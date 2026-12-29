@@ -43,7 +43,8 @@
 
 ## 5 分钟零基础安装步骤
 
-详细图文说明与排错请看 👉 **[零基础保姆级安装教程 (docs/INSTALL_GUIDE_ZH.md)](docs/INSTALL_GUIDE_ZH.md)**
+- 人类点鼠标安装请看 👉 **[零基础保姆级安装教程 (docs/INSTALL_GUIDE_ZH.md)](docs/INSTALL_GUIDE_ZH.md)**
+- 直接交给 AI 助手（Antigravity / Claude Code / Codex / Cursor 等）自动跑 CLI 炼丹与写回，请直接把本仓库交给 AI，它会自动读取根目录的 👉 **[AI Agent 操作指南 (AGENTS.md)](AGENTS.md)**
 
 1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新的 **`nightreign_cloth_qa_v3.5.0.zip`**（不用解压）。
 2. 打开 Blender → 顶部菜单 **编辑 (Edit)** → **偏好设置 (Preferences)** → **获取扩展 (Get Extensions)** → 右上角下拉箭头 → **从磁盘安装 (Install from Disk...)** → 选中下载的 `.zip` 文件。
