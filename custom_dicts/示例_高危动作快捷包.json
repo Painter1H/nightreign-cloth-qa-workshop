@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "name": "示例 · 高危动作快捷包",
+  "skeleton_archive": "../../nr_c0000_anims/c0000.anibnd.dcx",
+  "categories": [
+    { "id": "ext_demo_stress", "name": "[示例] 外部词典 · 高危三连" }
+  ],
+  "presets": [
+    {
+      "id": "ext_demo_combo",
+      "name": "[示例] 疾跑急转 + 蹬墙跳 + 女爵连闪",
+      "note": "演示外部词典自定义多动作组合（可直接删改或替换成你自己的动作包）",
+      "clips": [
+        "../../nr_c0000_anims/c0000_a00_hi.anibnd.dcx|a000_026260:1",
+        "../../nr_c0000_anims/c0000_a00_hi.anibnd.dcx|a000_202410:1",
+        "../../nr_c0000_anims/c0000_a00_hi.anibnd.dcx|a000_027170:1"
+      ]
+    }
+  ],
+  "clips": [
+    {
+      "id": "a000_026260",
+      "cn_name": "[示例] 疾跑 180° 急转",
+      "en_name": "Sprint 180",
+      "category": "ext_demo_stress",
+      "archive": "../../nr_c0000_anims/c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "外部词典示例条目：支持相对本 JSON 的路径、绝对路径或单个松散 .hkx 文件"
+    },
+    {
+      "id": "a000_202410",
+      "cn_name": "[示例] 蹬墙跳翻跃",
+      "en_name": "Wall Jump Start B F",
+      "category": "ext_demo_stress",
+      "archive": "../../nr_c0000_anims/c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "外部词典示例条目：可测试大幅抬腿对裙摆和披肩的冲击"
+    },
+    {
+      "id": "a906_660000",
+      "cn_name": "[示例] 隐士鲜血魔咒",
+      "en_name": "Blood Magic Start",
+      "category": "ext_demo_stress",
+      "archive": "../../nr_c0000_anims/c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "外部词典示例条目：演示同一份外部词典里混引多个不同 .anibnd.dcx 动作包"
+    }
+  ]
+}

@@ -1,0 +1,233 @@
+{
+  "schema_version": 1,
+  "suite_id": "duchess_exam",
+  "target_role": "女爵 (Duchess)",
+  "name": "女爵 · 炼丹考卷（初试短卷 + 复试全卷）",
+  "verified": true,
+  "verified_by": "user",
+  "verified_at": "2026-12-29",
+  "verify_note": "已按角色专属测试包标准 v1.1 组卷并经用户人工复查签字转正（通用底包 7 项 470 帧含 1 秒站立待机与普通跑跳起跳/落地；女爵专属 7 项 820 帧含专属跑、二段前左连闪、真·二段后空翻 a000_027171、独立短剑模组 a273 轻重击与绝招【落幕之章】），全部通过 --validate-clips 5项体检，正式解锁自动炼丹",
+  "anim_dir": "../../nr_c0000_anims",
+  "skeleton_archive": "../../nr_c0000_anims/c0000.anibnd.dcx",
+  "categories": [
+    { "id": "exam_duchess", "name": "考卷 · 女爵动作" }
+  ],
+  "short_exam": {
+    "name": "女爵 · 初试短卷（5 动作 / 430 帧 · 照妖镜）",
+    "note": "通用高危 2 项（170帧 / 40%）+ 女爵专属连闪与短剑 3 项（260帧 / 60%），供自动进化跑全量 150 组",
+    "clips": [
+      "a000_020300:2",
+      "a000_026260:1",
+      "a000_027170:1",
+      "a000_027162:1",
+      "a273_030000:1"
+    ]
+  },
+  "full_exam": {
+    "name": "女爵 · 复试全卷（14 动作 / 1290 帧 · 已签字）",
+    "note": "通用底包 7 项（470帧 / 36%，含 1 秒站立待机 + 普通跑跳起跳/落地）+ 女爵专属跑/前左连闪/真后空翻/短剑轻重击/落幕之章 7 项（820帧 / 64%），供初试 Top 8 复试防过拟合",
+    "clips": [
+      "a000_000000:1@60",
+      "a000_020000:1",
+      "a000_020300:2",
+      "a000_026260:1",
+      "a000_202020:1",
+      "a000_202110:1",
+      "a000_202410:1",
+      "a000_020140:2",
+      "a000_027170:1",
+      "a000_027172:1",
+      "a000_027171:1",
+      "a273_030000:1",
+      "a273_030500:1",
+      "a903_630000:1"
+    ]
+  },
+  "presets": [
+    {
+      "id": "duchess_exam_short",
+      "name": "【考卷】女爵初试短卷（5 动作 · 430帧）",
+      "note": "急速冲刺×2 / 急速冲刺急转 / 二段前连闪 / 一段左垫步 / 女爵专属短剑轻击1",
+      "clips": [
+        "a000_020300:2",
+        "a000_026260:1",
+        "a000_027170:1",
+        "a000_027162:1",
+        "a273_030000:1"
+      ]
+    },
+    {
+      "id": "duchess_exam_full",
+      "name": "【考卷】女爵复试全卷（14 动作 · 1290帧 · 已签字）",
+      "note": "站立1秒/慢走/急速冲刺/急转/普通起跳/前跳落地/踢墙跳跃 + 女爵专属跑/二段前左连闪/真·二段后空翻/专属短剑轻重击/绝招【落幕之章】",
+      "clips": [
+        "a000_000000:1@60",
+        "a000_020000:1",
+        "a000_020300:2",
+        "a000_026260:1",
+        "a000_202020:1",
+        "a000_202110:1",
+        "a000_202410:1",
+        "a000_020140:2",
+        "a000_027170:1",
+        "a000_027172:1",
+        "a000_027171:1",
+        "a273_030000:1",
+        "a273_030500:1",
+        "a903_630000:1"
+      ]
+    }
+  ],
+  "clips": [
+    {
+      "id": "a000_000000",
+      "cn_name": "站立待机（1秒快检）",
+      "en_name": "Idle",
+      "role_group": "common",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_lo.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包（复试截取前 60 帧=1秒）：检查静息自然垂感、站立防微抖与防铁板"
+    },
+    {
+      "id": "a000_020000",
+      "cn_name": "步行（慢走）",
+      "en_name": "Walk Front Light Type 0",
+      "role_group": "common",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：检查低速步态自然摆动，防止调参过死变木板"
+    },
+    {
+      "id": "a000_020300",
+      "cn_name": "急速冲刺（夜环高速奔跑）",
+      "en_name": "Sprint Front Light Type 0",
+      "role_group": "common",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "通用高危（初试+复试）：官方操作名「急速冲刺」，查高速跑图迎风凹坑与脚底避让"
+    },
+    {
+      "id": "a000_026260",
+      "cn_name": "急速冲刺 · 180° 急转",
+      "en_name": "Sprint 180",
+      "role_group": "common",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用高危（初试+复试）：急转甩身与后纱/长裙防卡中线主考项"
+    },
+    {
+      "id": "a000_202020",
+      "cn_name": "普通跳跃 · 跑动起跳（前）",
+      "en_name": "Jump F Direction Front",
+      "role_group": "common",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：日常跑图高频前跳起跳（48帧），查腾空抬腿与裙摆自然展开"
+    },
+    {
+      "id": "a000_202110",
+      "cn_name": "普通跳跃 · 前跳落地",
+      "en_name": "Jump Land F Normal Height Front CMSG",
+      "role_group": "common",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：日常前跳落地缓冲（48帧），查蹲起落脚时裙摆触地与防膝盖穿模"
+    },
+    {
+      "id": "a000_202410",
+      "cn_name": "踢墙跳跃（蹬墙跳）",
+      "en_name": "Wall Jump Start B F",
+      "role_group": "common",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：官方教程名「踢墙跳跃」，大幅抬膝踢墙翻跃，查裙摆掀翻与肩披风复位"
+    },
+    {
+      "id": "a000_020140",
+      "cn_name": "女爵专属跑步",
+      "en_name": "Run Front Light Type 0 Lady",
+      "role_group": "role_specific",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "女爵专属：特有轻快跑姿与高频摆臂"
+    },
+    {
+      "id": "a000_027170",
+      "cn_name": "女爵连续闪避 · 二段连闪（前）",
+      "en_name": "Lady Step Type B Light Front",
+      "role_group": "role_specific",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵高危（初试+复试）：能力【优雅身段】二段爆发大跨步前闪，最易拉扯侧裙与穿腿"
+    },
+    {
+      "id": "a000_027162",
+      "cn_name": "女爵闪避 · 一段垫步（左）",
+      "en_name": "Lady Step Type A Light Left",
+      "role_group": "role_specific",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵高危（初试）：横向侧滑闪避，专抓侧裙与垂袖左右横甩"
+    },
+    {
+      "id": "a000_027172",
+      "cn_name": "女爵连续闪避 · 二段连闪（左）",
+      "en_name": "Lady Step Type B Light Left",
+      "role_group": "role_specific",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵专属（复试）：横向二段大跨步连闪，防侧向过拟合"
+    },
+    {
+      "id": "a000_027171",
+      "cn_name": "女爵连续闪避 · 二段后空翻（后）",
+      "en_name": "Lady Step Type B Light Back",
+      "role_group": "role_specific",
+      "category": "exam_duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵专属（仅女爵考卷收录）：真正的腾空倒立后空翻（骨盆升至 1.65m、向后翻跃 4.3m），极限查长裙与披风防掀翻穿模"
+    },
+    {
+      "id": "a273_030000",
+      "cn_name": "女爵专属短剑 · 轻击 1 段",
+      "en_name": "Duchess Unique Dagger Light 1 (a273)",
+      "role_group": "role_specific",
+      "category": "exam_duchess",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵独立短剑动作模组（a273，初试+复试）：近战快挥检查手臂穿披肩与垂袖甩动"
+    },
+    {
+      "id": "a273_030500",
+      "cn_name": "女爵专属短剑 · 重击 1 段",
+      "en_name": "Duchess Unique Dagger Heavy 1 (a273)",
+      "role_group": "role_specific",
+      "category": "exam_duchess",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵独立短剑动作模组（a273，复试代表招）：大跨步前冲重击（前移近 3 米），查下摆拉扯与穿腿"
+    },
+    {
+      "id": "a903_630000",
+      "cn_name": "女爵绝招【落幕之章】（隐身起手）",
+      "en_name": "All Hide Start",
+      "role_group": "role_specific",
+      "category": "exam_duchess",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：女爵绝招【落幕之章】（AllHideStart），4秒大开合起手，检验全身布料舒展与收拢（已避开增量叠加技艺【重演】a903_539*）"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "nightreign_cloth_qa"
+version = "3.5.0"
+name = "黑夜君临 · 布料可视化工坊"
+tagline = "Elden Ring Nightreign Havok 2018 布料离线仿真、OpenCL GPU 自动进化炼丹、14 机位显眼度与安全写回工坊"
+maintainer = "Painter1H"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:MIT",
+]
+
+tags = ["3D View", "Physics", "Animation"]
+
+[permissions]
+files = "读写本地布料 QA 缓存、皮肤包 (.partsbnd.dcx)、动作包 (.anibnd.dcx) 与外部动作词典 JSON"
+# [Antigravity]

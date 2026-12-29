@@ -1,0 +1,45 @@
+# Build outputs & compiled binaries
+bin/
+dist/
+obj/
+runner_proj/bin/
+runner_proj/obj/
+runner_proj/csc_build.rsp
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Local QA caches, optimization runs & logs
+_qa_demo/
+_qa_live_cache/
+_qa_tune_cache/
+_qa_opt_runs/
+_imported_dicts.json
+*.log
+*.bak
+
+# Copyrighted game assets & third-party binaries (NEVER commit)
+*.dcx
+*.hkx
+*.flver
+*.tpf
+*.bdt
+*.bhd
+*.dll
+*.exe
+*.zip
+nr_c0000_anims/
+
+# Private calibration & temporary validation logs
+score_profiles/calib_baseline_*.json
+exam_suites/*_validate.json
+live_solver_benchmark.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+# [Antigravity]

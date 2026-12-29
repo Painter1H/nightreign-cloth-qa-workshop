@@ -1,0 +1,221 @@
+{
+  "schema_version": 1,
+  "suite_id": "recluse_exam",
+  "target_role": "隐士 (Recluse)",
+  "name": "隐士 · 炼丹考卷（初试短卷 + 复试全卷）",
+  "verified": true,
+  "verified_by": "user",
+  "verified_at": "2026-12-29",
+  "verify_note": "已按角色专属测试包标准 v1.1 组卷并经用户人工复查签字转正（通用底包 7 项 470 帧含 1 秒站立待机与普通跑跳起跳/落地；隐士专属 7 项 1210 帧含前左法术滑步、辉石魔砾 a401 + 辉石弯弧 a416 双基础法术基底、混合魔法吸痕与重力球 a535_045010、绝招【血魂歌】），全部通过 --validate-clips 5项体检，正式解锁自动炼丹",
+  "anim_dir": "../../nr_c0000_anims",
+  "skeleton_archive": "../../nr_c0000_anims/c0000.anibnd.dcx",
+  "categories": [
+    { "id": "exam_recluse", "name": "考卷 · 隐士动作" }
+  ],
+  "short_exam": {
+    "name": "隐士 · 初试短卷（4 动作 / 370 帧 · 照妖镜）",
+    "note": "通用高危 2 项（170帧 / 46%）+ 隐士滑步与辉石魔砾基础施法 2 项（200帧 / 54%），供自动进化跑全量 150 组",
+    "clips": [
+      "a000_020300:2",
+      "a000_026260:1",
+      "a000_027190:1",
+      "a401_045010:1"
+    ]
+  },
+  "full_exam": {
+    "name": "隐士 · 复试全卷（14 动作 / 1680 帧 · 已签字）",
+    "note": "通用底包 7 项（470帧 / 28%，含 1 秒站立待机 + 普通跑跳起跳/落地）+ 隐士前左滑步/辉石魔砾/辉石弯弧/吸痕/重力球/血魂歌 7 项（1210帧 / 72%），供初试 Top 8 复试防过拟合",
+    "clips": [
+      "a000_000000:1@60",
+      "a000_020000:1",
+      "a000_020300:2",
+      "a000_026260:1",
+      "a000_202020:1",
+      "a000_202110:1",
+      "a000_202410:1",
+      "a000_027190:1",
+      "a000_027192:1",
+      "a401_045010:1",
+      "a416_045010:1",
+      "a906_560000:1",
+      "a535_045010:1",
+      "a906_660000:1"
+    ]
+  },
+  "presets": [
+    {
+      "id": "recluse_exam_short",
+      "name": "【考卷】隐士初试短卷（4 动作 · 370帧）",
+      "note": "急速冲刺×2 / 急速冲刺急转 / 隐士前滑步 / 辉石魔砾施法释放",
+      "clips": [
+        "a000_020300:2",
+        "a000_026260:1",
+        "a000_027190:1",
+        "a401_045010:1"
+      ]
+    },
+    {
+      "id": "recluse_exam_full",
+      "name": "【考卷】隐士复试全卷（14 动作 · 1680帧 · 已签字）",
+      "note": "站立1秒/慢走/急速冲刺/急转/普通起跳/前跳落地/踢墙跳跃 + 前左法术滑步/辉石魔砾/辉石弯弧/混合魔法吸痕/混合魔法重力球/绝招【血魂歌】",
+      "clips": [
+        "a000_000000:1@60",
+        "a000_020000:1",
+        "a000_020300:2",
+        "a000_026260:1",
+        "a000_202020:1",
+        "a000_202110:1",
+        "a000_202410:1",
+        "a000_027190:1",
+        "a000_027192:1",
+        "a401_045010:1",
+        "a416_045010:1",
+        "a906_560000:1",
+        "a535_045010:1",
+        "a906_660000:1"
+      ]
+    }
+  ],
+  "clips": [
+    {
+      "id": "a000_000000",
+      "cn_name": "站立待机（1秒快检）",
+      "en_name": "Idle",
+      "role_group": "common",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_lo.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包（复试截取前 60 帧=1秒）：检查静息垂感与防站立微抖"
+    },
+    {
+      "id": "a000_020000",
+      "cn_name": "步行（慢走）",
+      "en_name": "Walk Front Light Type 0",
+      "role_group": "common",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：检查低速步态自然飘动，防铁板裙"
+    },
+    {
+      "id": "a000_020300",
+      "cn_name": "急速冲刺（夜环高速奔跑）",
+      "en_name": "Sprint Front Light Type 0",
+      "role_group": "common",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "通用高危（初试+复试）：官方操作名「急速冲刺」，查高速跑图迎风凹坑"
+    },
+    {
+      "id": "a000_026260",
+      "cn_name": "急速冲刺 · 180° 急转",
+      "en_name": "Sprint 180",
+      "role_group": "common",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用高危（初试+复试）：急转甩身与防卡中线主考项"
+    },
+    {
+      "id": "a000_202020",
+      "cn_name": "普通跳跃 · 跑动起跳（前）",
+      "en_name": "Jump F Direction Front",
+      "role_group": "common",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：日常跑图高频前跳起跳（48帧），查腾空抬腿与裙摆自然展开"
+    },
+    {
+      "id": "a000_202110",
+      "cn_name": "普通跳跃 · 前跳落地",
+      "en_name": "Jump Land F Normal Height Front CMSG",
+      "role_group": "common",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：日常前跳落地缓冲（48帧），查蹲起落脚时裙摆触地与防膝盖穿模"
+    },
+    {
+      "id": "a000_202410",
+      "cn_name": "踢墙跳跃（蹬墙跳）",
+      "en_name": "Wall Jump Start B F",
+      "role_group": "common",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：官方教程名「踢墙跳跃」，大抬膝踢墙翻跃"
+    },
+    {
+      "id": "a000_027190",
+      "cn_name": "隐士闪避 · 法术滑步（前）",
+      "en_name": "Magic Step Light Front",
+      "role_group": "role_specific",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "隐士高危（初试+复试）：标志性悬浮长距离滑闪，查滞空拖尾与穿腿"
+    },
+    {
+      "id": "a000_027192",
+      "cn_name": "隐士闪避 · 法术滑步（左）",
+      "en_name": "Magic Step Light Left",
+      "role_group": "role_specific",
+      "category": "exam_recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "隐士专属：侧向悬浮滑闪，查横向宽摆漂移"
+    },
+    {
+      "id": "a401_045010",
+      "cn_name": "辉石魔砾 · 施法释放",
+      "en_name": "Glintstone Pebble Fire Right (a401)",
+      "role_group": "role_specific",
+      "category": "exam_recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用基础法术基底 1（官方 refType=1）：隐士最高频直发挥杖，查肩披风与垂袖防穿臂"
+    },
+    {
+      "id": "a416_045010",
+      "cn_name": "辉石弯弧 · 施法释放",
+      "en_name": "Glintstone Arc Fire Right (a416)",
+      "role_group": "role_specific",
+      "category": "exam_recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用基础法术基底 2（官方 refType=16）：横向大弧度挥杖施法，查手臂横扫穿披肩"
+    },
+    {
+      "id": "a906_560000",
+      "cn_name": "隐士技艺【混合魔法】· 吸痕 1",
+      "en_name": "Elemental Absorption Start",
+      "role_group": "role_specific",
+      "category": "exam_recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：隐士技艺【混合魔法】（ElementalAbsorptionStart），双臂舒展吸取属性痕，查肩部与大袖折叠"
+    },
+    {
+      "id": "a535_045010",
+      "cn_name": "隐士技艺【混合魔法】· 重力球释放",
+      "en_name": "Mixcraft Gravity Ball Fire Right (a535)",
+      "role_group": "role_specific",
+      "category": "exam_recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方 MixcraftMagicParam（魔力+火+雷 ID=80200 -> a535）：混合魔法重力球完整 5 秒释放，全面考验高抬臂与披风裙摆"
+    },
+    {
+      "id": "a906_660000",
+      "cn_name": "隐士绝招【血魂歌】",
+      "en_name": "Blood Magic Start",
+      "role_group": "role_specific",
+      "category": "exam_recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：隐士绝招【血魂歌】（BloodMagicStart），5秒高举双臂大绝招，全面考验肩披风、垂袖与后纱"
+    }
+  ]
+}

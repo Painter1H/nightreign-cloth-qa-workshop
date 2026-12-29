@@ -1,0 +1,611 @@
+{
+  "version": 1,
+  "name": "内置 · 黑夜君临动作词典",
+  "anim_dir": "../nr_c0000_anims",
+  "skeleton_archive": "../nr_c0000_anims/c0000.anibnd.dcx",
+  "categories": [
+    { "id": "common_move", "name": "通用 · 移动与急速冲刺" },
+    { "id": "common_dodge", "name": "通用 · 翻滚跳跃与攻击" },
+    { "id": "common_magic", "name": "通用 · 法术与祷告施法" },
+    { "id": "duchess", "name": "女爵专属（跑/闪避/落幕之章）" },
+    { "id": "recluse", "name": "隐士专属（滑步/混合魔法/血魂歌）" },
+    { "id": "other_nightfarers", "name": "其他夜行者精选（6人）" }
+  ],
+  "presets": [
+    {
+      "id": "classic_4",
+      "name": "经典 4 动作回归包（步行/举盾冲刺/后跃/道具）",
+      "note": "与历史 v27 / v27.1 测试完全对齐的 496 帧回归组合",
+      "clips": ["a000_020000:2", "a000_023200:3", "a000_027000:1", "a000_050020:1"]
+    },
+    {
+      "id": "duchess_suite",
+      "name": "女爵实战一套（专属跑/一段垫步/二段连闪/落幕之章）",
+      "note": "集中检验女爵高机动跑闪与绝招【落幕之章】下的侧裙拉扯与垂袖跟随",
+      "clips": ["a000_020140:2", "a000_027160:1", "a000_027170:1", "a903_630000:1"]
+    },
+    {
+      "id": "recluse_suite",
+      "name": "隐士实战一套（急速冲刺/法术滑步/混合魔法/辉石魔砾）",
+      "note": "覆盖隐士跑图、悬浮滑闪、技艺【混合魔法】与常规辉石魔砾施法的全套布料考验",
+      "clips": ["a000_020300:2", "a000_027190:2", "a906_560000:1", "a401_045010:1"]
+    },
+    {
+      "id": "stress_extreme",
+      "name": "高危极限一套（急速冲刺急转/踢墙跳跃/砸地/钩爪射击）",
+      "note": "专抓卡中线、裙摆掀翻和触地弹飞的极端动作组合",
+      "clips": ["a000_026260:1", "a000_202410:1", "a000_202140:1", "a900_500010:1"]
+    },
+    {
+      "id": "wylder_suite",
+      "name": "追踪者爆发一套（急速冲刺/钩爪射击/追击斩/袭击桩柱）",
+      "note": "高速前冲与大力弓身爆发，适合检查宽披风和裙摆防穿腿",
+      "clips": ["a000_020300:2", "a900_500010:1", "a900_500020:1", "a900_600000:1"]
+    }
+  ],
+  "clips": [
+    {
+      "id": "a000_000000",
+      "cn_name": "站立待机",
+      "en_name": "Idle",
+      "category": "common_move",
+      "archive": "c0000_a00_lo.anibnd.dcx",
+      "default_loops": 1,
+      "note": "检查静息自然垂感、站立是否微抖或被胶囊顶翘"
+    },
+    {
+      "id": "a000_020000",
+      "cn_name": "步行（慢走）",
+      "en_name": "Walk Front Light Type 0",
+      "category": "common_move",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "慢速步态自然摆动，看裙摆/披风柔和跟随（历史基线项）"
+    },
+    {
+      "id": "a000_020100",
+      "cn_name": "普通跑步",
+      "en_name": "Run Front Light Type 0",
+      "category": "common_move",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 3,
+      "note": "常规轻跑小步幅，检查大小腿碰撞体是否顺滑贴合"
+    },
+    {
+      "id": "a000_020200",
+      "cn_name": "冲刺（长按闪避键）",
+      "en_name": "Dash Front Light Type 0",
+      "category": "common_move",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 3,
+      "note": "官方操作名「冲刺」：常规按住闪避键奔跑，检验迎风扬起幅度与脚底避让"
+    },
+    {
+      "id": "a000_020300",
+      "cn_name": "急速冲刺（夜环高速奔跑）",
+      "en_name": "Sprint Front Light Type 0",
+      "category": "common_move",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 3,
+      "note": "官方操作名「急速冲刺」：夜环最高频高速跑图动作，重点测试 TransferMotion 防迎风凹坑"
+    },
+    {
+      "id": "a000_022300",
+      "cn_name": "急速冲刺 · 急停",
+      "en_name": "Sprint Stop CMSG 00",
+      "category": "common_move",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "急速冲刺骤停，看惯性前冲是否把裙摆反包进膝盖"
+    },
+    {
+      "id": "a000_026260",
+      "cn_name": "急速冲刺 · 180° 急转",
+      "en_name": "Sprint 180",
+      "category": "common_move",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "高速掉头甩身，高危测试后纱/长裙会不会打结或卡中线"
+    },
+    {
+      "id": "a000_023200",
+      "cn_name": "举盾冲刺（旧基线）",
+      "en_name": "Guard On Dash",
+      "category": "common_move",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 3,
+      "note": "保留历史 v27 回归基线动作，方便与旧缓存直接对齐比对"
+    },
+
+    {
+      "id": "a000_027100",
+      "cn_name": "翻滚 · 轻负重（前）",
+      "en_name": "Rolling Light Front",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方操作名「翻滚/闪避」：轻负重前翻滚，躯干大幅蜷缩与披风起身后复位"
+    },
+    {
+      "id": "a000_027110",
+      "cn_name": "翻滚 · 中负重（前）",
+      "en_name": "Rolling Medium Front",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方操作名「翻滚/闪避」：最常用的中负重翻滚，排查腰背和长裙大弯曲穿模"
+    },
+    {
+      "id": "a000_027000",
+      "cn_name": "后跃（通用后撤步）",
+      "en_name": "Back Step Light",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方操作名「后跃」：静止按闪避键瞬间后撤跳步，专门测试前裙摆是否穿腿（历史基线项）"
+    },
+    {
+      "id": "a000_202020",
+      "cn_name": "普通跳跃 · 跑动起跳（前）",
+      "en_name": "Jump F Direction Front",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方常规跑动前跳（前跃约 3.2 米），平时跑图最常用起跳动作，查腾空抬腿与裙摆起伏"
+    },
+    {
+      "id": "a000_202110",
+      "cn_name": "普通跳跃 · 前跳落地",
+      "en_name": "Jump Land F Normal Height Front CMSG",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "常规前跳落地缓冲动作，查蹲起落脚时裙摆触地缓冲与防膝盖穿模"
+    },
+    {
+      "id": "a000_202030",
+      "cn_name": "冲刺起跳",
+      "en_name": "Jump D Direction Front",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "冲刺中腾空起跳，看布料滞空展开与下落张力"
+    },
+    {
+      "id": "a000_202410",
+      "cn_name": "踢墙跳跃（蹬墙跳）",
+      "en_name": "Wall Jump Start B F",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方教程名「踢墙跳跃」：大幅抬膝踢墙翻跃，极易暴露肩披风与裙摆掀翻"
+    },
+    {
+      "id": "a000_202140",
+      "cn_name": "高空落地（砸地缓冲）",
+      "en_name": "Jump Land N Great Height",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "高处深蹲落地缓冲，检查地面碰撞与防弹飞"
+    },
+    {
+      "id": "a020_030000",
+      "cn_name": "通用匕首 · 轻击 1 段",
+      "en_name": "Dagger Attack Right Light 1 (a020)",
+      "category": "common_dodge",
+      "archive": "c0000_a2x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方通用武器类 a020（匕首/短剑通用模组）轻击 1 段，快速挥砍检查手臂穿披肩与垂袖甩动"
+    },
+    {
+      "id": "a020_030010",
+      "cn_name": "通用匕首 · 轻击 2 段",
+      "en_name": "Dagger Attack Right Light 2 (a020)",
+      "category": "common_dodge",
+      "archive": "c0000_a2x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方通用武器类 a020（匕首/短剑通用模组）反手连击 2 段，检查跨步扭腰与前摆跟随"
+    },
+    {
+      "id": "a023_030000",
+      "cn_name": "长剑 · 轻击 1 段",
+      "en_name": "Straight Sword Attack Right Light 1 (a023)",
+      "category": "common_dodge",
+      "archive": "c0000_a2x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方武器类 a023（长剑/直剑）标准横斩，检验肩披风、袖口与裙摆联动"
+    },
+    {
+      "id": "a029_030000",
+      "cn_name": "打刀 · 轻击 1 段",
+      "en_name": "Katana Attack Right Light 1 (a029)",
+      "category": "common_dodge",
+      "archive": "c0000_a2x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方武器类 a029（打刀）大跨步斜斩，检查转身挥刀时的肩背披风遮挡"
+    },
+    {
+      "id": "a042_030000",
+      "cn_name": "徒手 / 搏击手套 · 轻击 1 段",
+      "en_name": "Unarmed / Fist Attack Right Light 1 (a042)",
+      "category": "common_dodge",
+      "archive": "c0000_a4x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方武器类 a042（徒手/搏击手套）出拳直击，快速前冲挥拳检查臂部穿披肩"
+    },
+    {
+      "id": "a000_050020",
+      "cn_name": "使用道具举手（旧基线 Item05）",
+      "en_name": "Item OneShot (050020)",
+      "category": "common_dodge",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方状态 ItemOneShot / ItemWeaponRepair（保留历史 v27 回归里的抬手动作，便于与旧报告核对）"
+    },
+
+    {
+      "id": "a401_045000",
+      "cn_name": "辉石魔砾 · 施法起手",
+      "en_name": "Glintstone Pebble Launch Right (a401)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方魔法表 refType=1（辉石魔砾/辉石大魔砾/辉石冰块）举杖起手"
+    },
+    {
+      "id": "a401_045010",
+      "cn_name": "辉石魔砾 · 施法释放",
+      "en_name": "Glintstone Pebble Fire Right (a401)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 2,
+      "note": "官方魔法表 refType=1（辉石魔砾/辉石大魔砾/辉石冰块）标准右手挥杖释放，通用基础法术测试基底"
+    },
+    {
+      "id": "a416_045010",
+      "cn_name": "辉石弯弧 · 施法释放",
+      "en_name": "Glintstone Arc Fire Right (a416)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方魔法表 refType=16（辉石弯弧）横向挥杖横扫释放，通用基础法术测试基底"
+    },
+    {
+      "id": "a402_045010",
+      "cn_name": "辉石彗星 · 施法释放",
+      "en_name": "Glintstone Cometshard Fire Right (a402)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方魔法表 refType=2（辉石彗星/帚星/旋飞魔砾/黑夜彗星）蓄势挥杖释放"
+    },
+    {
+      "id": "a405_045010",
+      "cn_name": "罗蕾塔的大弓 · 拉弓释放",
+      "en_name": "Loretta's Greatbow Fire Right (a405)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方魔法表 refType=5（罗蕾塔的大弓/绝招）侧身拉满魔力大弓释放，专查双臂穿披肩"
+    },
+    {
+      "id": "a406_045010",
+      "cn_name": "蕾娜菈的满月 / 暗月 · 释放",
+      "en_name": "Rennala's Full Moon Fire Right (a406)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方魔法表 refType=6（蕾娜菈的满月/菈妮的暗月）腾空舒展释放大型法术，兼测肩披风与前后裙摆"
+    },
+    {
+      "id": "a407_045012",
+      "cn_name": "彗星亚兹勒 · 持续引导",
+      "en_name": "Comet Azur Loop Right (a407)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方魔法表 refType=7（彗星亚兹勒/奔放结晶）长时间举杖引导，检查腋下与袖口是否卡折"
+    },
+    {
+      "id": "a409_045010",
+      "cn_name": "卡利亚大剑 / 月光剑 · 挥砍",
+      "en_name": "Carian Greatsword Fire Right (a409)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方魔法表 refType=9（卡利亚大剑/亚杜拉的月光剑）大范围魔法剑横扫"
+    },
+    {
+      "id": "a417_045010",
+      "cn_name": "投火 / 黑焰 · 祷告投掷",
+      "en_name": "Flame Sling / Black Flame Fire Right (a417)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方魔法表 refType=17（投火/黑焰/感受巨人火焰吧）经典抛火祷告动作"
+    },
+    {
+      "id": "a480_045010",
+      "cn_name": "卡利亚迅剑 · 快斩释放",
+      "en_name": "Carian Slicer Fire Right (a480)",
+      "category": "common_magic",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 2,
+      "note": "官方魔法表 refType=80（卡利亚迅剑）高频前冲法剑快斩，检查垂袖与裙摆连动"
+    },
+
+    {
+      "id": "a000_020140",
+      "cn_name": "女爵专属跑步",
+      "en_name": "Run Front Light Type 0 Lady",
+      "category": "duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 3,
+      "note": "女爵特有轻盈跑姿与摆臂，测长裙和大摆披风最贴近实战"
+    },
+    {
+      "id": "a000_027160",
+      "cn_name": "女爵闪避 · 一段垫步（前）",
+      "en_name": "Lady Step Type A Light Front",
+      "category": "duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "女爵能力【优雅身段】一段闪避：高频滑步前闪，检验侧裙和下摆突然加速时的拉扯"
+    },
+    {
+      "id": "a000_027170",
+      "cn_name": "女爵连续闪避 · 二段连闪（前）",
+      "en_name": "Lady Step Type B Light Front",
+      "category": "duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "女爵能力【优雅身段】二段连续闪避（向前）：爆发大跨步连闪，全游戏最容易把布料拉飞的常规闪避"
+    },
+    {
+      "id": "a000_027171",
+      "cn_name": "女爵连续闪避 · 二段后空翻（后）",
+      "en_name": "Lady Step Type B Light Back",
+      "category": "duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵能力【优雅身段】二段连续闪避（向后）：真正的腾空倒立后空翻（骨盆升至 1.65m、向后翻跃 4.3m），极限检验长裙与披风防掀翻穿模"
+    },
+    {
+      "id": "a000_027162",
+      "cn_name": "女爵闪避 · 一段垫步（左）",
+      "en_name": "Lady Step Type A Light Left",
+      "category": "duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "女爵能力【优雅身段】侧向一段滑闪，专门检查垂袖与侧裙左右横甩"
+    },
+    {
+      "id": "a000_027060",
+      "cn_name": "女爵后跃 · 一段后撤",
+      "en_name": "Lady Back Step Light",
+      "category": "duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵专属一段后跃（LadyBackStep），查前裙摆与脚面避让"
+    },
+    {
+      "id": "a000_027070",
+      "cn_name": "女爵二段后跃 · 衔接后跳",
+      "en_name": "Lady Back Step 2 Light",
+      "category": "duchess",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵连续后跃的第二段衔接后跳（LadyBackStep2，非后空翻；真后空翻为 a000_027171）"
+    },
+    {
+      "id": "a273_030000",
+      "cn_name": "女爵专属短剑 · 轻击 1 段",
+      "en_name": "Duchess Unique Dagger Light 1 (a273)",
+      "category": "duchess",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵独立短剑动作模组（a273）轻击 1 段，检验近战挥刀时臂部与肩披风/垂袖跟随"
+    },
+    {
+      "id": "a273_030500",
+      "cn_name": "女爵专属短剑 · 重击 1 段",
+      "en_name": "Duchess Unique Dagger Heavy 1 (a273)",
+      "category": "duchess",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "女爵独立短剑动作模组（a273）大跨步重击（前冲近 3 米），高危检验裙摆与披风拉扯"
+    },
+    {
+      "id": "a903_630000",
+      "cn_name": "女爵绝招【落幕之章】（隐身起手）",
+      "en_name": "All Hide Start",
+      "category": "duchess",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：女爵绝招【落幕之章】，全身舒展起手检验整身布料展开与收拢（注：女爵技艺【重演】为上半身增量叠加动画，不可独立整身回放）"
+    },
+    {
+      "id": "a903_635000",
+      "cn_name": "女爵空中绝招【落幕之章】",
+      "en_name": "Air All Hide Start",
+      "category": "duchess",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "空中腾跃释放女爵绝招【落幕之章】（带前向滞空位移），检查长裙与后纱滞空展开及落地缓冲"
+    },
+
+    {
+      "id": "a000_027190",
+      "cn_name": "隐士闪避 · 法术滑步（前）",
+      "en_name": "Magic Step Light Front",
+      "category": "recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "隐士专属悬浮长距离法术滑步，检查长裙滞空拖尾与防穿透"
+    },
+    {
+      "id": "a000_027192",
+      "cn_name": "隐士闪避 · 法术滑步（左）",
+      "en_name": "Magic Step Light Left",
+      "category": "recluse",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "隐士侧向悬浮滑闪，观察宽裙摆与后纱的横向惯性漂移"
+    },
+    {
+      "id": "a906_560000",
+      "cn_name": "隐士技艺【混合魔法】· 吸痕 1",
+      "en_name": "Elemental Absorption Start",
+      "category": "recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：隐士技艺【混合魔法】吸取属性痕起手 1，双臂舒展测试披肩折叠"
+    },
+    {
+      "id": "a906_560010",
+      "cn_name": "隐士技艺【混合魔法】· 吸痕 2",
+      "en_name": "Elemental Absorption 2 Start",
+      "category": "recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：隐士技艺【混合魔法】吸痕动作 2，检查大动作挥臂与裙摆联动"
+    },
+    {
+      "id": "a906_560020",
+      "cn_name": "隐士技艺【混合魔法】· 吸痕 3",
+      "en_name": "Elemental Absorption 3 Start",
+      "category": "recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：隐士技艺【混合魔法】大开合施法 3，高强度测试肩袖防穿模"
+    },
+    {
+      "id": "a535_045010",
+      "cn_name": "隐士技艺【混合魔法】· 重力球释放",
+      "en_name": "Mixcraft Gravity Ball Fire Right (a535)",
+      "category": "recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方 MixcraftMagicParam（魔力+火+雷 ID=80200 -> a535）：混合魔法重力球完整 5 秒释放动作"
+    },
+    {
+      "id": "a906_660000",
+      "cn_name": "隐士绝招【血魂歌】",
+      "en_name": "Blood Magic Start",
+      "category": "recluse",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：隐士绝招【血魂歌】，5 秒高举双臂发力，全面考验肩披风、垂袖与后纱"
+    },
+
+    {
+      "id": "a900_500010",
+      "cn_name": "追踪者技艺【钩爪射击】· 飞跃拉近",
+      "en_name": "Fook Shot Move",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：追踪者技艺【钩爪射击】高速向前牵引突进，极限测长披风/长裙拉扯与抗风"
+    },
+    {
+      "id": "a900_500020",
+      "cn_name": "追踪者技艺【钩爪射击】· 追击斩",
+      "en_name": "Fook Shot Additional Attack 00",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：追踪者技艺【钩爪射击】派生追击斩，综合测急停扭腰与挥臂"
+    },
+    {
+      "id": "a900_600000",
+      "cn_name": "追踪者绝招【袭击桩柱】",
+      "en_name": "Pile Bunker Start",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：追踪者绝招【袭击桩柱】，蓄力弓身爆发重轰，检验腰背折弯与披风后扬"
+    },
+    {
+      "id": "a901_510000",
+      "cn_name": "守护者技艺【旋风】",
+      "en_name": "Wind Attack Start",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：守护者技艺【旋风】，大范围回旋挥扫，检验布料绕身旋转离心甩开"
+    },
+    {
+      "id": "a901_610000",
+      "cn_name": "守护者绝招【救世展翼】",
+      "en_name": "Dragoon Jump Start",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：守护者绝招【救世展翼】，高空大跳起势，检验极端垂直加速度与滞空垂落"
+    },
+    {
+      "id": "a902_520000",
+      "cn_name": "铁之眼技艺【标记】· 短刀突刺",
+      "en_name": "Hurt Dagger Attack",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：铁之眼技艺【标记】，高速压低重心前滑突刺，检验深蹲腿部碰撞防穿裙"
+    },
+    {
+      "id": "a902_620000",
+      "cn_name": "铁之眼绝招【穿杨一箭】",
+      "en_name": "Long Bow Snipe Start",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：铁之眼绝招【穿杨一箭】，侧身拉弓大开合蓄力射箭，检验双臂与披肩避让"
+    },
+    {
+      "id": "a904_541010",
+      "cn_name": "无赖技艺【反击】· 重拳 1 段",
+      "en_name": "Smash Attack 1",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：无赖技艺【反击】，大跨步扭腰爆发挥拳，测试腰部与侧裙扭转张力"
+    },
+    {
+      "id": "a904_640000",
+      "cn_name": "无赖绝招【图腾碑石】",
+      "en_name": "Rock Wall Attack Start",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：无赖绝招【图腾碑石】，高举重砸地面，检验大幅弯腰和落地布料缓冲"
+    },
+    {
+      "id": "a905_551010",
+      "cn_name": "复仇者技艺【召唤灵魂】· 竖琴 1",
+      "en_name": "Necromance Summon 1",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：复仇者技艺【召唤灵魂】，优雅抬臂召灵动作，检查袖口与轻纱自然垂摆"
+    },
+    {
+      "id": "a905_650000",
+      "cn_name": "复仇者绝招【不死行军】",
+      "en_name": "Living Dead Start",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：复仇者绝招【不死行军】，长时间祈祷抬臂发力动作，检查全套布料柔顺起伏"
+    },
+    {
+      "id": "a907_571020",
+      "cn_name": "执行者技艺【妖刀】· 战技斩",
+      "en_name": "Demon Sword Arts",
+      "category": "other_nightfarers",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "官方正式名：执行者技艺【妖刀】，居合疾速拔刀斩击，检验瞬时高角速度甩动与回弹"
+    }
+  ]
+}

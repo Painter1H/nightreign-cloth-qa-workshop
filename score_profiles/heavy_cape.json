@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "id": "heavy_cape",
+  "name": "厚重披风",
+  "description": "适用于厚重长披风、骑士大氅、斗篷等追求沉稳垂坠与宽幅随动、严防铁板僵硬与掀翻卡中线的部位。",
+  "recommended_for": ["披风", "大氅", "斗篷", "Cape", "Mantle", "Cloak", "BD_cape"],
+  "calibrated_on": "通用厚重披风基准（女爵复试全卷 1,290 帧）",
+  "dimension_weights": {
+    "anti_clip": 0.38,
+    "liveliness": 0.26,
+    "stability": 0.22,
+    "silhouette": 0.14
+  },
+  "hard_gates": {
+    "allow_exploded": false,
+    "min_swing_mm": 85.0,
+    "max_idle_jitter_mm": 1.20,
+    "max_jitter_spike_p95_mm": 44.0,
+    "max_lr_lock_ratio": 0.82,
+    "max_turn_cross_midline_ratio": 0.08,
+    "disqualified_cap_score": 32.0
+  },
+  "anti_clip": {
+    "body_vis_per_frame_ok": 2.0,
+    "body_vis_per_frame_bad": 60.0,
+    "body_vis_peak_ok": 150.0,
+    "body_vis_peak_bad": 1400.0,
+    "body_streak_ratio_ok": 0.04,
+    "body_streak_ratio_bad": 0.42,
+    "cloth_vis_per_frame_ok": 20.0,
+    "cloth_vis_per_frame_bad": 220.0,
+    "sub_weights": {
+      "body_vis_per_frame": 0.50,
+      "body_vis_peak": 0.18,
+      "body_streak_ratio": 0.22,
+      "cloth_vis_per_frame": 0.10
+    },
+    "gpu_override": {
+      "blend_weight": 0.75,
+      "gpu_score_ok": 2.0,
+      "gpu_score_bad": 100.0,
+      "gpu_peak_ok": 10.0,
+      "gpu_peak_bad": 240.0
+    }
+  },
+  "liveliness": {
+    "swing_sweet_min_mm": 185.0,
+    "swing_sweet_max_mm": 275.0,
+    "swing_iron_zero_mm": 65.0,
+    "swing_wild_zero_mm": 420.0,
+    "lr_lock_ok": 0.35,
+    "lr_lock_bad": 0.80,
+    "swing_weight": 0.82,
+    "lr_lock_weight": 0.18
+  },
+  "stability": {
+    "idle_jitter_ok_mm": 0.15,
+    "idle_jitter_bad_mm": 1.80,
+    "jitter_p95_ok_mm": 24.0,
+    "jitter_p95_bad_mm": 50.0,
+    "turn_cross_ok_ratio": 0.005,
+    "turn_cross_bad_ratio": 0.100,
+    "turn_recovery_ok_mm": 140.0,
+    "turn_recovery_bad_mm": 400.0,
+    "sub_weights": {
+      "idle_jitter": 0.34,
+      "jitter_p95": 0.28,
+      "turn_cross": 0.26,
+      "turn_recovery": 0.12
+    }
+  },
+  "silhouette": {
+    "vis_stretch_p95_ok": 1.08,
+    "vis_stretch_p95_bad": 1.45,
+    "fold_crease_ok": 0.008,
+    "fold_crease_bad": 0.050,
+    "hem_lift_p95_ok_mm": 720.0,
+    "hem_lift_p95_bad_mm": 1500.0,
+    "ground_excess_ok_mm": 50.0,
+    "ground_excess_bad_mm": 240.0,
+    "sub_weights": {
+      "vis_stretch": 0.30,
+      "fold_crease": 0.16,
+      "hem_lift": 0.38,
+      "ground_excess": 0.16
+    }
+  },
+  "custom_hook_py": null
+}

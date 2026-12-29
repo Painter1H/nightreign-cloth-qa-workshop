@@ -1,0 +1,56 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>ClothQaRunner</AssemblyName>
+    <OutputPath>..\bin\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Optimize>true</Optimize>
+    <NoWarn>CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;CS0649;CS0169</NoWarn>
+    <SmithboxDir Condition="'$(SmithboxDir)' == ''">$(SMITHBOX_DIR)</SmithboxDir>
+    <SmithboxLibs Condition="'$(SmithboxLibs)' == '' and '$(SmithboxDir)' != ''">$(SmithboxDir)\Libs</SmithboxLibs>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\ClothQaRunner.cs" Link="ClothQaRunner.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Andre.Core">
+      <HintPath>$(SmithboxLibs)\Andre.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Andre.SoulsFormats">
+      <HintPath>$(SmithboxLibs)\Andre.SoulsFormats.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Andre.IO">
+      <HintPath>$(SmithboxLibs)\Andre.IO.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Havok.Core">
+      <HintPath>$(SmithboxLibs)\Havok.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Havok.Shared">
+      <HintPath>$(SmithboxLibs)\Havok.Shared.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Havok.Formats">
+      <HintPath>$(SmithboxLibs)\Havok.Formats.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Havok.hk2018">
+      <HintPath>$(SmithboxLibs)\Havok.hk2018.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Havok.Files">
+      <HintPath>$(SmithboxLibs)\Havok.Files.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
+<!-- [Antigravity] -->

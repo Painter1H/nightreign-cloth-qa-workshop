@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "id": "light_veil",
+  "name": "轻薄飘纱",
+  "description": "适用于轻薄后纱、丝带、长飘带、薄纱外罩等追求大弧线飘逸感但要防止狂抖抽搐和急转卡中线的部位。",
+  "recommended_for": ["后纱", "飘带", "薄纱", "RearCape", "Veil", "Ribbon", "Scarf"],
+  "calibrated_on": "通用轻薄飘纱基准（女爵复试全卷 1,290 帧）",
+  "dimension_weights": {
+    "anti_clip": 0.34,
+    "liveliness": 0.32,
+    "stability": 0.22,
+    "silhouette": 0.12
+  },
+  "hard_gates": {
+    "allow_exploded": false,
+    "min_swing_mm": 90.0,
+    "max_idle_jitter_mm": 3.5,
+    "max_jitter_spike_p95_mm": 50.0,
+    "max_lr_lock_ratio": 0.85,
+    "max_turn_cross_midline_ratio": 0.12,
+    "disqualified_cap_score": 32.0
+  },
+  "anti_clip": {
+    "body_vis_per_frame_ok": 0.5,
+    "body_vis_per_frame_bad": 30.0,
+    "body_vis_peak_ok": 40.0,
+    "body_vis_peak_bad": 700.0,
+    "body_streak_ratio_ok": 0.01,
+    "body_streak_ratio_bad": 0.22,
+    "cloth_vis_per_frame_ok": 30.0,
+    "cloth_vis_per_frame_bad": 280.0,
+    "sub_weights": {
+      "body_vis_per_frame": 0.44,
+      "body_vis_peak": 0.18,
+      "body_streak_ratio": 0.16,
+      "cloth_vis_per_frame": 0.22
+    },
+    "gpu_override": {
+      "blend_weight": 0.75,
+      "gpu_score_ok": 2.0,
+      "gpu_score_bad": 100.0,
+      "gpu_peak_ok": 10.0,
+      "gpu_peak_bad": 240.0
+    }
+  },
+  "liveliness": {
+    "swing_sweet_min_mm": 200.0,
+    "swing_sweet_max_mm": 310.0,
+    "swing_iron_zero_mm": 75.0,
+    "swing_wild_zero_mm": 470.0,
+    "lr_lock_ok": 0.42,
+    "lr_lock_bad": 0.85,
+    "swing_weight": 0.82,
+    "lr_lock_weight": 0.18
+  },
+  "stability": {
+    "idle_jitter_ok_mm": 0.60,
+    "idle_jitter_bad_mm": 4.50,
+    "jitter_p95_ok_mm": 28.0,
+    "jitter_p95_bad_mm": 62.0,
+    "turn_cross_ok_ratio": 0.015,
+    "turn_cross_bad_ratio": 0.140,
+    "turn_recovery_ok_mm": 160.0,
+    "turn_recovery_bad_mm": 450.0,
+    "sub_weights": {
+      "idle_jitter": 0.35,
+      "jitter_p95": 0.30,
+      "turn_cross": 0.25,
+      "turn_recovery": 0.10
+    }
+  },
+  "silhouette": {
+    "vis_stretch_p95_ok": 1.10,
+    "vis_stretch_p95_bad": 1.65,
+    "fold_crease_ok": 0.010,
+    "fold_crease_bad": 0.075,
+    "hem_lift_p95_ok_mm": 750.0,
+    "hem_lift_p95_bad_mm": 1480.0,
+    "ground_excess_ok_mm": 60.0,
+    "ground_excess_bad_mm": 280.0,
+    "sub_weights": {
+      "vis_stretch": 0.32,
+      "fold_crease": 0.18,
+      "hem_lift": 0.32,
+      "ground_excess": 0.18
+    }
+  },
+  "custom_hook_py": null
+}
