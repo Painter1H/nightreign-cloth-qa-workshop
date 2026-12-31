@@ -1,0 +1,249 @@
+{
+  "schema_version": 1,
+  "suite_id": "wylder_exam",
+  "target_role": "追踪者 (Wylder)",
+  "name": "追踪者 · 炼丹考卷（初试短卷 + 复试全卷）",
+  "verified": true,
+  "verified_by": "user",
+  "verified_at": "2026-12-31",
+  "verify_note": "已按角色专属测试包标准 v1.1 组卷并经用户人工复查签字转正（通用底包 6 项含站立1秒/慢走/急速冲刺/180急转/前跳起跳与落地；追踪者专属 9 项含中负重翻滚、独立大剑 a270 单手轻击1/双手轻击1/翻滚垫步斩/双手重击终段、钩爪射击突进/钩爪追击斩、地面与空中绝招袭击桩柱），全部通过 --validate-clips 5项体检，正式解锁自动炼丹",
+  "anim_dir": "../../nr_c0000_anims",
+  "skeleton_archive": "../../nr_c0000_anims/c0000.anibnd.dcx",
+  "categories": [
+    { "id": "exam_wylder", "name": "考卷 · 追踪者动作" }
+  ],
+  "short_exam": {
+    "name": "追踪者 · 初试短卷（6 动作 / 792 帧 · 照妖镜）",
+    "note": "直线高速/翻滚翻转/单手大剑1-2连击/双手大剑/钩爪空中追击斩 6 个高危维度，供自动进化海选",
+    "clips": [
+      "a000_020300:2",
+      "a000_027110:1",
+      "a270_030000:1",
+      "a270_030010:1",
+      "a270_032000:1",
+      "a900_500020:1"
+    ]
+  },
+  "full_exam": {
+    "name": "追踪者 · 复试全卷（16 动作 / 1970 帧 · 已签字）",
+    "note": "零重复全维度覆盖：站立1秒/慢走/急速冲刺/急转/前跳起跳落地 + 中负重翻滚 + 追踪者独立大剑 a270 5 招（含单手1-2连击）+ 钩爪突进与追击斩 + 地面/空中袭击桩柱",
+    "clips": [
+      "a000_000000:1@60",
+      "a000_020000:1",
+      "a000_020300:2",
+      "a000_026260:1",
+      "a000_027110:1",
+      "a000_202020:1",
+      "a000_202110:1",
+      "a270_030000:1",
+      "a270_030010:1",
+      "a270_032000:1",
+      "a270_030300:1",
+      "a270_032505:1",
+      "a900_500010:1",
+      "a900_500020:1",
+      "a900_600000:1",
+      "a900_605000:1"
+    ]
+  },
+  "presets": [
+    {
+      "id": "wylder_exam_short",
+      "name": "【考卷】追踪者初试短卷（6 动作 · 792帧）",
+      "note": "急速冲刺×2 / 中负重前翻滚 / 大剑单手轻击1-2连击 / 大剑双手轻击1 / 钩爪追击斩",
+      "clips": [
+        "a000_020300:2",
+        "a000_027110:1",
+        "a270_030000:1",
+        "a270_030010:1",
+        "a270_032000:1",
+        "a900_500020:1"
+      ]
+    },
+    {
+      "id": "wylder_exam_full",
+      "name": "【考卷】追踪者复试全卷（16 动作 · 1970帧 · 已签字）",
+      "note": "站立1秒/慢走/急速冲刺/180急转/翻滚/前跳起跳与落地 + 大剑单手轻1-2/双手轻1/翻滚垫步斩/双手重击终段 + 钩爪突进/追击斩 + 地面与空中袭击桩柱",
+      "clips": [
+        "a000_000000:1@60",
+        "a000_020000:1",
+        "a000_020300:2",
+        "a000_026260:1",
+        "a000_027110:1",
+        "a000_202020:1",
+        "a000_202110:1",
+        "a270_030000:1",
+        "a270_030010:1",
+        "a270_032000:1",
+        "a270_030300:1",
+        "a270_032505:1",
+        "a900_500010:1",
+        "a900_500020:1",
+        "a900_600000:1",
+        "a900_605000:1"
+      ]
+    }
+  ],
+  "clips": [
+    {
+      "id": "a000_000000",
+      "cn_name": "站立待机（1秒快检）",
+      "en_name": "Idle",
+      "role_group": "common",
+      "category": "exam_wylder",
+      "archive": "c0000_a00_lo.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包（复试截取前60帧=1秒）：专抓静止高频微抖与约束打架"
+    },
+    {
+      "id": "a000_020000",
+      "cn_name": "步行（慢走）",
+      "en_name": "Walk Front Light Type 0",
+      "role_group": "common",
+      "category": "exam_wylder",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：检查慢走时护胯稳重度与裙摆自然垂坠、防僵硬"
+    },
+    {
+      "id": "a000_020300",
+      "cn_name": "急速冲刺（夜环高速奔跑）",
+      "en_name": "Sprint Front Light Type 0",
+      "role_group": "common",
+      "category": "exam_wylder",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 2,
+      "note": "通用高危（初试+复试）：直线高速抗风、防迎风凹坑与前腿穿裙"
+    },
+    {
+      "id": "a000_026260",
+      "cn_name": "急速冲刺 · 180° 急转",
+      "en_name": "Sprint 180",
+      "role_group": "common",
+      "category": "exam_wylder",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用高危：高速急停掉头横向甩裙，防卡中线与锁子甲掀翻"
+    },
+    {
+      "id": "a000_027110",
+      "cn_name": "翻滚 · 中负重（前）",
+      "en_name": "Rolling Medium Front",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "追踪者常规闪避（初试+复试）：骨盆最低 0.13m 全周翻转与起身后裙摆复位"
+    },
+    {
+      "id": "a000_202020",
+      "cn_name": "普通跳跃 · 跑动起跳（前）",
+      "en_name": "Jump F Direction Front",
+      "role_group": "common",
+      "category": "exam_wylder",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：日常前跳腾空抬腿与裙摆自然展开"
+    },
+    {
+      "id": "a000_202110",
+      "cn_name": "普通跳跃 · 前跳落地",
+      "en_name": "Jump Land F Normal Height Front CMSG",
+      "role_group": "common",
+      "category": "exam_wylder",
+      "archive": "c0000_a00_hi.anibnd.dcx",
+      "default_loops": 1,
+      "note": "通用底包：落地深蹲缓冲、查裙摆触地与防膝盖穿模"
+    },
+    {
+      "id": "a270_030000",
+      "cn_name": "追踪者大剑 · 单手轻击 1",
+      "en_name": "Wylder Unique Greatsword 1H Light 1 (a270)",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "追踪者独立大剑模组（初试+复试）：低重心大弓步横斩（pelY=0.44m）"
+    },
+    {
+      "id": "a270_030010",
+      "cn_name": "追踪者大剑 · 单手轻击 2",
+      "en_name": "Wylder Unique Greatsword 1H Light 2 (a270)",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "追踪者独立大剑模组（初试+复试）：单手二段反手回挥，实机重点防左腿穿锁子甲/蓝裙"
+    },
+    {
+      "id": "a270_032000",
+      "cn_name": "追踪者大剑 · 双手轻击 1",
+      "en_name": "Wylder Unique Greatsword 2H Light 1 (a270)",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "追踪者独立大剑模组（初试+复试）：高频双手大范围扭腰横挥"
+    },
+    {
+      "id": "a270_030300",
+      "cn_name": "追踪者大剑 · 翻滚/垫步斩",
+      "en_name": "Wylder Unique Greatsword 1H Step Attack (a270)",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "追踪者独立大剑模组：深蹲骤发突刺斩（a270 全模组最高布料单帧甩速 0.384m/f）"
+    },
+    {
+      "id": "a270_032505",
+      "cn_name": "追踪者大剑 · 双手重击终段",
+      "en_name": "Wylder Unique Greatsword 2H Heavy 1 End (a270)",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "追踪者独立大剑模组：a270 全模组最高前冲爆发（rootStep=0.183m/f）重劈"
+    },
+    {
+      "id": "a900_500010",
+      "cn_name": "追踪者技艺【钩爪射击】· 飞跃拉近",
+      "en_name": "Fook Shot Move",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "17.8m 极速钩爪突进（clothStep=0.979m/f 全库极值），测高速 TransferMotion 与抗拉"
+    },
+    {
+      "id": "a900_500020",
+      "cn_name": "追踪者技艺【钩爪射击】· 追击斩",
+      "en_name": "Fook Shot Additional Attack 00",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "初试+复试必考：腾空 1.35m 急停回旋派生斩，综合检验上下半身布料"
+    },
+    {
+      "id": "a900_600000",
+      "cn_name": "追踪者绝招【袭击桩柱】（地面）",
+      "en_name": "Pile Bunker Start",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "地面深蹲蓄力重轰（pelY=0.29m），检验腰背大折弯与披风/裙摆后扬"
+    },
+    {
+      "id": "a900_605000",
+      "cn_name": "追踪者绝招【袭击桩柱】（空中）",
+      "en_name": "Air Pile Bunker Start",
+      "role_group": "role_specific",
+      "category": "exam_wylder",
+      "archive": "c0000_a9x.anibnd.dcx",
+      "default_loops": 1,
+      "note": "空中腾跃爆发重轰（pelY 0.34→1.27m，clothStep=0.642m/f 全库第二剧烈）"
+    }
+  ]
+}

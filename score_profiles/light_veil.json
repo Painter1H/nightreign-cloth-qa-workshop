@@ -1,23 +1,42 @@
 {
-  "schema_version": 1,
+  "schema_version": 3,
   "id": "light_veil",
   "name": "轻薄飘纱",
-  "description": "适用于轻薄后纱、丝带、长飘带、薄纱外罩等追求大弧线飘逸感但要防止狂抖抽搐和急转卡中线的部位。",
+  "description": "适用于轻薄后纱、丝带、长飘带、薄纱外罩等追求大弧线飘逸感但要防止狂抖抽搐和急转卡中线的部位，默认关闭围裹露肢检测。",
   "recommended_for": ["后纱", "飘带", "薄纱", "RearCape", "Veil", "Ribbon", "Scarf"],
-  "calibrated_on": "通用轻薄飘纱基准（女爵复试全卷 1,290 帧）",
+  "calibrated_on": "v3.7 通用骨架（经轻薄后纱披风全卷 1,290 帧实测校准）",
   "dimension_weights": {
     "anti_clip": 0.34,
-    "liveliness": 0.32,
-    "stability": 0.22,
-    "silhouette": 0.12
+    "liveliness": 0.31,
+    "stability": 0.21,
+    "silhouette": 0.14
   },
   "hard_gates": {
     "allow_exploded": false,
     "min_swing_mm": 90.0,
     "max_idle_jitter_mm": 3.5,
     "max_jitter_spike_p95_mm": 50.0,
+    "max_pop_max_mm": 640.0,
     "max_lr_lock_ratio": 0.85,
     "max_turn_cross_midline_ratio": 0.12,
+    "max_rest_bulge_mean_mm": 13.0,
+    "max_rest_bulge_p95_mm": 30.0,
+    "max_rest_indent_mean_mm": 10.0,
+    "max_hem_invert_ratio": 0.18,
+    "min_zone_area_p05": 0.45,
+    "max_dyn_area_p95_ratio": 1.60,
+    "max_dyn_area_max_ratio": 1.95,
+    "max_dyn_zone_max_p95_ratio": 1.90,
+    "max_ring_stretch_max": null,
+    "max_ring_tear_ratio": null,
+    "core_clip_regression_guard": {
+      "enabled": true,
+      "warn_ratio": 1.40,
+      "fail_ratio": 1.95,
+      "min_abs_body_cm2": 10.0,
+      "min_abs_cloth_cm2": 12.0,
+      "min_abs_gpu_score": 14.0
+    },
     "disqualified_cap_score": 32.0
   },
   "anti_clip": {
@@ -37,10 +56,22 @@
     },
     "gpu_override": {
       "blend_weight": 0.75,
+      "cloth_gpu_weight": 0.50,
       "gpu_score_ok": 2.0,
       "gpu_score_bad": 100.0,
       "gpu_peak_ok": 10.0,
       "gpu_peak_bad": 240.0
+    },
+    "limb_exposure": {
+      "enabled": false,
+      "require_closed_hem": true,
+      "weight_in_anti_clip": 0.0,
+      "ratio_ok": null,
+      "ratio_bad": null,
+      "p95_mm_ok": null,
+      "p95_mm_bad": null,
+      "ratio_weight": 0.45,
+      "p95_weight": 0.55
     }
   },
   "liveliness": {
@@ -50,40 +81,84 @@
     "swing_wild_zero_mm": 470.0,
     "lr_lock_ok": 0.42,
     "lr_lock_bad": 0.85,
-    "swing_weight": 0.82,
-    "lr_lock_weight": 0.18
+    "rel_vel_ok_mps": null,
+    "rel_vel_bad_mps": null,
+    "swing_weight": 0.70,
+    "lr_lock_weight": 0.15,
+    "rel_vel_weight": 0.15
   },
   "stability": {
     "idle_jitter_ok_mm": 0.60,
     "idle_jitter_bad_mm": 4.50,
     "jitter_p95_ok_mm": 28.0,
     "jitter_p95_bad_mm": 62.0,
+    "pop_ratio_ok": null,
+    "pop_ratio_bad": null,
+    "pop_max_ok_mm": null,
+    "pop_max_bad_mm": null,
     "turn_cross_ok_ratio": 0.015,
     "turn_cross_bad_ratio": 0.140,
     "turn_recovery_ok_mm": 160.0,
     "turn_recovery_bad_mm": 450.0,
     "sub_weights": {
-      "idle_jitter": 0.35,
-      "jitter_p95": 0.30,
-      "turn_cross": 0.25,
-      "turn_recovery": 0.10
+      "idle_jitter": 0.31,
+      "jitter_p95": 0.25,
+      "pop": 0.14,
+      "turn_cross": 0.21,
+      "turn_recovery": 0.09
     }
   },
   "silhouette": {
     "vis_stretch_p95_ok": 1.10,
     "vis_stretch_p95_bad": 1.65,
-    "fold_crease_ok": 0.010,
-    "fold_crease_bad": 0.075,
+    "ring_stretch_p99_ok": null,
+    "ring_stretch_p99_bad": null,
+    "ring_tear_ok": null,
+    "ring_tear_bad": null,
+    "dyn_area_p95_ok": null,
+    "dyn_area_p95_bad": null,
+    "dyn_zone_max_p95_ok": null,
+    "dyn_zone_max_p95_bad": null,
     "hem_lift_p95_ok_mm": 750.0,
     "hem_lift_p95_bad_mm": 1480.0,
+    "hem_lift_span_ok_ratio": 0.75,
+    "hem_lift_span_bad_ratio": 1.45,
+    "hem_invert_ok": 0.020,
+    "hem_invert_bad": 0.140,
+    "zone_area_p05_ok": 0.70,
+    "zone_area_p05_bad": 0.42,
+    "bunch_frame_ok": 0.08,
+    "bunch_frame_bad": 0.34,
+    "crease_dihedral_ok": 0.012,
+    "crease_dihedral_bad": 0.065,
     "ground_excess_ok_mm": 60.0,
     "ground_excess_bad_mm": 280.0,
-    "sub_weights": {
-      "vis_stretch": 0.32,
-      "fold_crease": 0.18,
-      "hem_lift": 0.32,
-      "ground_excess": 0.18
+    "group_weights": {
+      "area_fidelity": 0.28,
+      "stretch_tear": 0.26,
+      "crease_invert": 0.22,
+      "hem_ground": 0.24
     }
   },
+  "auto_rules": {
+    "dyn_area_p95_ok_margin": 0.05,
+    "dyn_area_p95_bad_margin": 0.35,
+    "dyn_area_p95_abs_ok_floor": 1.15,
+    "dyn_area_p95_abs_bad_cap": 1.65,
+    "dyn_zone_max_ok_margin": 0.08,
+    "dyn_zone_max_bad_margin": 0.42,
+    "ring_stretch_ok_scale": 0.92,
+    "ring_stretch_bad_scale": 1.38,
+    "ring_tear_ok_scale": 0.75,
+    "ring_tear_bad_add": 0.05,
+    "pop_ratio_ok_scale": 0.75,
+    "pop_ratio_bad_scale": 1.65,
+    "pop_max_ok_scale": 0.85,
+    "pop_max_bad_scale": 1.45,
+    "rel_vel_ok_scale": 0.72,
+    "rel_vel_bad_scale": 0.32
+  },
+  "search_bounds_override": null,
+  "collider_bounds_override": null,
   "custom_hook_py": null
 }

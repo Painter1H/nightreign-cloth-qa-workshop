@@ -46,6 +46,382 @@ public static class ClothQaBatchEval {
     internal struct SimEdge {
         public int A, B;
         public float InvRestLen;
+        public bool IsHorizontal; // v3.7: |dY|/restLen < 0.45 -> ring stretch / tear monitor [Antigravity]
+    }
+
+    internal sealed class CoveredBodyProbePack {
+        public int NumProbes;
+        public float SectorCoverage;
+        public bool IsOffCenter;
+        public Vector3[] ProbePosFlat = Array.Empty<Vector3>(); // [totalFrames * NumProbes] root-removed model space
+        public Vector3[] ProbeRefAxis = Array.Empty<Vector3>(); // [totalFrames] root-removed model space
+        public bool Enabled => NumProbes >= 8;
+    }
+
+    // Shared universal limb-exposure probe builder (zero hardcoded part names; used by BOTH CPU & GPU!) [Antigravity]
+    internal static CoveredBodyProbePack BuildCoveredBodyProbes(
+        ClothQaRunner.ClothSimRuntime targetProbeRt,
+        Matrix4x4[] dstRefW,
+        int pelvisIdx,
+        FLVER2 flv,
+        List<int> skinMeshIndices,
+        Func<int, (int numVerts, float[] vertsFlat)> getStaticMeshSlotData,
+        Matrix4x4[][] flatSkelW,
+        Matrix4x4[] flatInvRoot,
+        Vector3[] pelvisPos,
+        int totalFrames
+    ) {
+        var pack = new CoveredBodyProbePack();
+        var basis = targetProbeRt.GetGeomBasis(pelvisIdx);
+        float minDynY = basis.MinDynY;
+        float maxDynY = basis.MaxDynY;
+        float spanY = maxDynY - minDynY;
+        if (spanY < 0.10f) return pack;
+
+        var restPos = targetProbeRt.Sim.m_simClothPoses[0].m_positions;
+        int numP = targetProbeRt.NumP;
+        Vector3 refCenter = basis.RefCenter;
+
+        // 1. Divide dynamic cloth height [minDynY, maxDynY] into 12 bands x 16 azimuth sectors
+        const int nBands = 12, nSectors = 16;
+        var clothMaxR = new float[nBands, nSectors];
+        var bandHasCloth = new bool[nBands];
+        var bandSecMask = new int[nBands];
+        for (int i = 0; i < numP; i++) {
+            if (targetProbeRt.Sim.m_particleDatas[i].m_invMass <= 0f) continue;
+            var p = new Vector3(restPos[i].X, restPos[i].Y, restPos[i].Z);
+            int b = Math.Clamp((int)((p.Y - minDynY) / spanY * nBands), 0, nBands - 1);
+            float dx = p.X - refCenter.X;
+            float dz = p.Z - refCenter.Z;
+            float r = MathF.Sqrt(dx * dx + dz * dz);
+            if (r < 0.015f) continue;
+            int s = (int)MathF.Floor((MathF.Atan2(dz, dx) + MathF.PI) / (2f * MathF.PI) * nSectors) & (nSectors - 1);
+            if (r > clothMaxR[b, s]) clothMaxR[b, s] = r;
+            bandHasCloth[b] = true;
+            bandSecMask[b] |= (1 << s);
+        }
+
+        // Compute average sector coverage across occupied height bands (guard: < 45% auto-disables)
+        int occBands = 0;
+        double covSum = 0.0;
+        for (int b = 0; b < nBands; b++) {
+            if (!bandHasCloth[b]) continue;
+            occBands++;
+            covSum += BitOperations.PopCount((uint)bandSecMask[b]) / (double)nSectors;
+        }
+        float avgCov = occBands > 0 ? (float)(covSum / occBands) : 0f;
+        pack.SectorCoverage = avgCov;
+        pack.IsOffCenter = basis.IsOffCenter;
+        if (avgCov < 0.45f) return pack;
+
+        // 2. Scan bind-pose static body vertices: minDynY + 0.015m <= v.Y <= maxDynY - 0.08m, strictly inside cloth
+        // Invariant #6: bottom clearance 15mm, pick OUTERMOST surface point (max r_body) per (band, sector) cell
+        float yLo = minDynY + 0.015f;
+        float yHi = maxDynY - 0.080f;
+        if (yHi <= yLo) return pack;
+
+        var bestSlot = new int[nBands, nSectors];
+        var bestVert = new int[nBands, nSectors];
+        var bestR = new float[nBands, nSectors];
+        for (int b = 0; b < nBands; b++)
+            for (int s = 0; s < nSectors; s++) bestSlot[b, s] = -1;
+
+        for (int sIdx = 0; sIdx < skinMeshIndices.Count; sIdx++) {
+            var m = flv.Meshes[skinMeshIndices[sIdx]];
+            var verts = m.Vertices;
+            for (int vi = 0; vi < verts.Count; vi++) {
+                var v = verts[vi].Position;
+                if (v.Y < yLo || v.Y > yHi) continue;
+                int b = Math.Clamp((int)((v.Y - minDynY) / spanY * nBands), 0, nBands - 1);
+                float dx = v.X - refCenter.X;
+                float dz = v.Z - refCenter.Z;
+                float r = MathF.Sqrt(dx * dx + dz * dz);
+                if (r <= 0.020f) continue;
+                int s = (int)MathF.Floor((MathF.Atan2(dz, dx) + MathF.PI) / (2f * MathF.PI) * nSectors) & (nSectors - 1);
+                float rCloth = clothMaxR[b, s];
+                if (rCloth <= 0f || r >= rCloth - 0.005f) continue;
+                if (r > bestR[b, s]) {
+                    bestR[b, s] = r;
+                    bestSlot[b, s] = sIdx;
+                    bestVert[b, s] = vi;
+                }
+            }
+        }
+
+        // Collect all valid cells ordered from bottom band up
+        var cellProbes = new List<(int sIdx, int vi, int band, int sec)>(nBands * nSectors);
+        for (int b = 0; b < nBands; b++) {
+            for (int s = 0; s < nSectors; s++) {
+                if (bestSlot[b, s] >= 0) cellProbes.Add((bestSlot[b, s], bestVert[b, s], b, s));
+            }
+        }
+        // Invariant #6: auto-disable if < 8 valid probes
+        if (cellProbes.Count < 8) return pack;
+
+        // Uniformly subsample to <= 64 probes preserving vertical + azimuthal spread
+        var chosen = new List<(int sIdx, int vi)>(Math.Min(64, cellProbes.Count));
+        if (cellProbes.Count <= 64) {
+            foreach (var cp in cellProbes) chosen.Add((cp.sIdx, cp.vi));
+        } else {
+            double step = (double)cellProbes.Count / 64.0;
+            for (int i = 0; i < 64; i++) {
+                int idx = Math.Min(cellProbes.Count - 1, (int)Math.Floor((i + 0.5) * step));
+                chosen.Add((cellProbes[idx].sIdx, cellProbes[idx].vi));
+            }
+        }
+
+        int nP = chosen.Count;
+        var posFlat = new Vector3[totalFrames * nP];
+        var axisArr = new Vector3[totalFrames];
+        for (int k = 0; k < nP; k++) {
+            var (sIdx, vi) = chosen[k];
+            var (nv, vertsFlat) = getStaticMeshSlotData(sIdx);
+            for (int fr = 0; fr < totalFrames; fr++) {
+                int off = (fr * nv + vi) * 3;
+                posFlat[fr * nP + k] = new Vector3(vertsFlat[off], vertsFlat[off + 1], vertsFlat[off + 2]);
+            }
+        }
+
+        if (!basis.IsOffCenter) {
+            Array.Copy(pelvisPos, axisArr, totalFrames);
+        } else {
+            // Off-center part (e.g., wide sleeve): anchor axis to per-frame cloth reference centroid in root-removed space
+            for (int fr = 0; fr < totalFrames; fr++) {
+                targetProbeRt.EvalOp0Public(flatSkelW[fr]);
+                var invR = flatInvRoot[fr];
+                Vector3 sum = Vector3.Zero;
+                int cnt = 0;
+                for (int i = 0; i < numP; i++) {
+                    if (targetProbeRt.Sim.m_particleDatas[i].m_invMass > 0f) {
+                        sum += Vector3.Transform(targetProbeRt.RefP[i], invR);
+                        cnt++;
+                    }
+                }
+                axisArr[fr] = cnt > 0 ? (sum / cnt) : pelvisPos[fr];
+            }
+        }
+
+        pack.NumProbes = nP;
+        pack.ProbePosFlat = posFlat;
+        pack.ProbeRefAxis = axisArr;
+        return pack;
+    }
+
+    // Nearest enabled collider by signed distance to capsule/sphere surface (for clip & limb-exposure blame attribution) [Antigravity]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static int FindNearestCollider(
+        Vector3 pt, Vector3[] colA, Vector3[] colB, float[] radA, float[] radB, bool[] colEn
+    ) {
+        int best = -1;
+        float bestSd = float.PositiveInfinity;
+        int n = colA.Length;
+        for (int ci = 0; ci < n; ci++) {
+            if (colEn != null && !colEn[ci]) continue;
+            var a = colA[ci];
+            var b = colB[ci];
+            var ab = b - a;
+            float l2 = ab.LengthSquared();
+            float t = l2 > 1e-8f ? Math.Clamp(Vector3.Dot(pt - a, ab) / l2, 0f, 1f) : 0f;
+            var closest = a + ab * t;
+            float r = radA[ci] + (radB[ci] - radA[ci]) * t;
+            float sd = Vector3.Distance(pt, closest) - r;
+            if (sd < bestSd) {
+                bestSd = sd;
+                best = ci;
+            }
+        }
+        return best;
+    }
+
+    // v3.8 shared bind-pose vertex welding (0.5mm tolerance) so UV seams / double-sided back faces never false-positive Track C self-intersection [Antigravity]
+    internal static int[] BuildWeldedVertIds(FLVER2.Mesh flvMesh) {
+        int nv = flvMesh.Vertices.Count;
+        var weld = new int[nv];
+        var map = new Dictionary<(int, int, int), int>(nv);
+        int nextId = 0;
+        for (int i = 0; i < nv; i++) {
+            var p = flvMesh.Vertices[i].Position;
+            var key = ((int)MathF.Round(p.X * 2000f), (int)MathF.Round(p.Y * 2000f), (int)MathF.Round(p.Z * 2000f));
+            if (!map.TryGetValue(key, out int wid)) {
+                wid = nextId++;
+                map[key] = wid;
+            }
+            weld[i] = wid;
+        }
+        return weld;
+    }
+
+    // v3.7 A-Pose static fine measurement: hem circumference, ground clearance, 3-band body/collider clearance & exam foot stride [Antigravity]
+    internal static object ComputeStaticMeasure(
+        ClothQaRunner.ClothSimRuntime rt,
+        Matrix4x4[] dstRefW,
+        int pelvisIdx,
+        FLVER2 flv,
+        List<int> skinMeshes,
+        ClothQaRunner.DecodedClip[] decodedArr,
+        Dictionary<string, int> dstSkelMap
+    ) {
+        var basis = rt.GetGeomBasis(pelvisIdx);
+        var restPos = rt.Sim.m_simClothPoses[0].m_positions;
+        int numP = rt.NumP;
+        float minY = basis.MinDynY, maxY = basis.MaxDynY;
+        float spanY = MathF.Max(0.01f, maxY - minY);
+        var refCenter = basis.RefCenter;
+
+        // Collect static body bind-pose vertices (within cloth Y±0.25m for fast exact distance)
+        float bindBodyMinY = float.PositiveInfinity;
+        var bodyPts = new List<Vector3>(4096);
+        foreach (int mi in skinMeshes) {
+            var verts = flv.Meshes[mi].Vertices;
+            for (int i = 0; i < verts.Count; i++) {
+                var v = verts[i].Position;
+                if (v.Y < bindBodyMinY) bindBodyMinY = v.Y;
+                if (v.Y >= minY - 0.25f && v.Y <= maxY + 0.25f) bodyPts.Add(v);
+            }
+        }
+        if (!float.IsFinite(bindBodyMinY)) bindBodyMinY = 0f;
+        // Subsample body vertices evenly if extremely dense (> 6000) to keep init < 25ms
+        if (bodyPts.Count > 6000) {
+            var sub = new List<Vector3>(6000);
+            double step = bodyPts.Count / 6000.0;
+            for (int i = 0; i < 6000; i++) sub.Add(bodyPts[(int)(i * step)]);
+            bodyPts = sub;
+        }
+
+        // Bind-pose collider endpoints in world space
+        int nCol = rt.Sim.m_perInstanceCollidables.Count;
+        var refColA = new Vector3[nCol];
+        var refColB = new Vector3[nCol];
+        for (int ci = 0; ci < nCol; ci++) {
+            int bi = (int)rt.Sim.m_collidableTransformMap.m_transformIndices[ci];
+            var refWm = rt.Sim.m_collidableTransformMap.m_offsets[ci] * dstRefW[bi];
+            refColA[ci] = Vector3.Transform(rt.ColEffLocalA[ci], refWm);
+            refColB[ci] = Vector3.Transform(rt.ColEffLocalB[ci], refWm);
+        }
+
+        // 1. Hem circumference (bottom ring) & ground clearance
+        float hemBandTop = minY + MathF.Max(0.05f, spanY * 0.10f);
+        var hemPts = new List<(float ang, Vector3 p)>(128);
+        for (int i = 0; i < numP; i++) {
+            if (rt.Sim.m_particleDatas[i].m_invMass <= 0f) continue;
+            var p = new Vector3(restPos[i].X, restPos[i].Y, restPos[i].Z);
+            if (p.Y <= hemBandTop) {
+                float ang = MathF.Atan2(p.Z - refCenter.Z, p.X - refCenter.X);
+                hemPts.Add((ang, p));
+            }
+        }
+        // Bucket bottom ring into up to 48 azimuth bins taking outermost point per bin for clean perimeter
+        const int nBins = 48;
+        var binHas = new bool[nBins];
+        var binPt = new Vector3[nBins];
+        var binR2 = new float[nBins];
+        foreach (var (ang, p) in hemPts) {
+            int b = (int)MathF.Floor((ang + MathF.PI) / (2f * MathF.PI) * nBins);
+            if (b < 0) b = 0; if (b >= nBins) b = nBins - 1;
+            float dx = p.X - refCenter.X, dz = p.Z - refCenter.Z;
+            float r2 = dx * dx + dz * dz;
+            if (!binHas[b] || r2 > binR2[b]) {
+                binHas[b] = true; binPt[b] = p; binR2[b] = r2;
+            }
+        }
+        var ringPts = new List<Vector3>(nBins);
+        for (int b = 0; b < nBins; b++) if (binHas[b]) ringPts.Add(binPt[b]);
+        bool isClosedHem = basis.AzimuthCoverage >= 0.72f && ringPts.Count >= 8;
+        double hemPerimM = 0.0;
+        if (ringPts.Count >= 2) {
+            for (int k = 0; k + 1 < ringPts.Count; k++) {
+                var d = ringPts[k + 1] - ringPts[k];
+                hemPerimM += Math.Sqrt(d.X * d.X + d.Z * d.Z);
+            }
+            if (isClosedHem) {
+                var d = ringPts[0] - ringPts[^1];
+                hemPerimM += Math.Sqrt(d.X * d.X + d.Z * d.Z);
+            }
+        }
+        double hemGroundClearMm = (minY - bindBodyMinY) * 1000.0;
+
+        // 2. 3-band static clearance (lower / mid / upper) to body skin & colliders
+        var bandBodyDists = new[] { new List<float>(), new List<float>(), new List<float>() };
+        var bandColDists = new[] { new List<float>(), new List<float>(), new List<float>() };
+        for (int i = 0; i < numP; i++) {
+            if (rt.Sim.m_particleDatas[i].m_invMass <= 0f) continue;
+            var p = new Vector3(restPos[i].X, restPos[i].Y, restPos[i].Z);
+            int bi = Math.Clamp((int)((p.Y - minY) / spanY * 3f), 0, 2); // 0=lower, 1=mid, 2=upper
+            if (bodyPts.Count > 0) {
+                float minD2 = float.PositiveInfinity;
+                for (int k = 0; k < bodyPts.Count; k++) {
+                    float d2 = Vector3.DistanceSquared(p, bodyPts[k]);
+                    if (d2 < minD2) minD2 = d2;
+                }
+                bandBodyDists[bi].Add(MathF.Sqrt(minD2) * 1000f);
+            }
+            if (nCol > 0) {
+                float minSd = float.PositiveInfinity;
+                for (int ci = 0; ci < nCol; ci++) {
+                    if (!rt.CollidableEnabled[ci]) continue;
+                    var a = refColA[ci]; var b = refColB[ci];
+                    var ab = b - a;
+                    float l2 = ab.LengthSquared();
+                    float t = l2 > 1e-8f ? Math.Clamp(Vector3.Dot(p - a, ab) / l2, 0f, 1f) : 0f;
+                    float r = rt.ColRadA[ci] + (rt.ColRadB[ci] - rt.ColRadA[ci]) * t;
+                    float sd = Vector3.Distance(p, a + ab * t) - r;
+                    if (sd < minSd) minSd = sd;
+                }
+                if (float.IsFinite(minSd)) bandColDists[bi].Add(minSd * 1000f);
+            }
+        }
+        static object PackBand(List<float> bDist, List<float> cDist) {
+            double bMin = bDist.Count > 0 ? bDist.Min() : 0.0;
+            double bP10 = bDist.Count > 0 ? Quantile(bDist, 0.10) : 0.0;
+            double bMean = bDist.Count > 0 ? bDist.Average() : 0.0;
+            double cMin = cDist.Count > 0 ? cDist.Min() : 0.0;
+            double cMean = cDist.Count > 0 ? cDist.Average() : 0.0;
+            return new {
+                count = bDist.Count,
+                bodyMinMm = Math.Round(bMin, 2),
+                bodyP10Mm = Math.Round(bP10, 2),
+                bodyMeanMm = Math.Round(bMean, 2),
+                colMinMm = Math.Round(cMin, 2),
+                colMeanMm = Math.Round(cMean, 2),
+            };
+        }
+
+        // 3. Exam max foot stride (XZ distance between L/R Foot or Toe0 across all decoded exam frames)
+        double examMaxStrideM = 0.0;
+        int lfIdx = -1, rfIdx = -1;
+        foreach (var (ln, rn) in new[] { ("L_Foot", "R_Foot"), ("L_Toe0", "R_Toe0"), ("L_Calf", "R_Calf") }) {
+            if (dstSkelMap.TryGetValue(ln, out int li) && dstSkelMap.TryGetValue(rn, out int ri)) {
+                lfIdx = li; rfIdx = ri; break;
+            }
+        }
+        if (lfIdx >= 0 && rfIdx >= 0 && decodedArr != null) {
+            foreach (var dc in decodedArr) {
+                for (int f = 0; f < dc.NumFrames; f++) {
+                    var pl = dc.WorldPoses[f][lfIdx].Translation;
+                    var pr = dc.WorldPoses[f][rfIdx].Translation;
+                    double d = Math.Sqrt((pl.X - pr.X) * (pl.X - pr.X) + (pl.Z - pr.Z) * (pl.Z - pr.Z));
+                    if (d > examMaxStrideM) examMaxStrideM = d;
+                }
+            }
+        }
+        double reqHemPerimM = examMaxStrideM > 0.05 ? (2.55 * examMaxStrideM) : 0.0;
+        double hemBudgetRatio = reqHemPerimM > 0.05 ? (hemPerimM / reqHemPerimM) : 0.0;
+
+        return new {
+            isClosedHem,
+            hemCircumferenceCm = Math.Round(hemPerimM * 100.0, 1),
+            hemMinYM = Math.Round(minY, 4),
+            bindBodyMinYM = Math.Round(bindBodyMinY, 4),
+            hemGroundClearanceMm = Math.Round(hemGroundClearMm, 1),
+            examMaxFootStrideCm = Math.Round(examMaxStrideM * 100.0, 1),
+            recommendedMinHemCm = Math.Round(reqHemPerimM * 100.0, 1),
+            hemCoverageBudgetRatio = Math.Round(hemBudgetRatio, 3),
+            bandClearance = new {
+                lower = PackBand(bandBodyDists[0], bandColDists[0]),
+                mid = PackBand(bandBodyDists[1], bandColDists[1]),
+                upper = PackBand(bandBodyDists[2], bandColDists[2]),
+            },
+        };
     }
 
     internal sealed class StaticMeshFrameData {
@@ -82,6 +458,7 @@ public static class ClothQaBatchEval {
         public int TargetNumDispV;
         public int TargetNumTris;
         public int[] TargetTris;
+        public int[] TargetVertWeldIds; // v3.8 Track C self-intersection UV-seam welded vertex IDs [Antigravity]
         public bool[] TargetRootExempt;
         public int PelvisIdx;
         public int RadarStride;
@@ -95,6 +472,14 @@ public static class ClothQaBatchEval {
         public int[] HemParticles;       // Lowest 25% dynamic particles at rest Y (hem lift monitor)
         public sbyte[] ParticleSideSign; // -1 = left (X < pelvisX - 0.05), +1 = right (X > pelvisX + 0.05), 0 = center
         public SimEdge[] VisualEdges;    // Unique edges of sim triangles involving >=1 dynamic particle
+        public ClothQaStructureAudit.VertEdge[] VertEdges;
+        public ClothQaStructureAudit.SimDihedralEdge[] SimDihedralEdges;
+        public ClothQaStructureAudit.ZoneTopology SimZones;
+        public ClothQaStructureAudit.SimDihedralEdge[] DispDihedralEdges;
+        public ClothQaStructureAudit.DispEdge[] DispVisualEdges;
+        public ClothQaStructureAudit.ZoneTopology DispZones;
+        public CoveredBodyProbePack LimbProbes;
+        public float ClothHeightSpanMm;
         public Matrix4x4[] RefSkelW;     // Bind-pose skeleton world transforms (for world-aligned collider patches & rest bulge check)
         public Vector3[] AuthoredRestPos; // Settled bind-pose particle positions for authored cloth (anti-balloon bulge baseline)
         public Vector3[] AuthoredRestNorm; // Bind-pose outward reference normals for rest bulge projection
@@ -140,16 +525,26 @@ public static class ClothQaBatchEval {
         public List<float> GlobalLinkStretch = new(8192);
         public List<float> GlobalLinkComp = new(8192);
         public List<float> GlobalHemLift = new(4096);
+        public List<float> GlobalSimZoneMin = new(1024);
+        public List<float> GlobalDispZoneMin = new(1024);
+        public List<float> GlobalDynAreaRatio = new(1024);
+        public List<float> GlobalDynZoneMaxRatio = new(1024);
+        public List<float> GlobalRingStretch = new(8192);
+        public List<float> GlobalLimbExpMm = new(8192);
+        public List<float> RestIndentSamples = new(512);
+        public Vector3[] DynInvPos;
 
         public EvalScratch(BatchSession sess) {
             Runtime = new ClothQaRunner.ClothSimRuntime(sess.TargetClothData, sess.TargetFlverMeshIdx, sess.TargetDispMesh);
             Runtime.SetRefSkeleton(sess.RefSkelW);
+            Runtime.FrictionMinPenM = ClothQaGpuBatch.ParityFrictionMinPenM; // v3.8: eliminate fp32 1-ULP ghost friction for exact CPU/GPU parity [Antigravity]
             HitFlagA = new bool[sess.TargetNumTris];
             DispFrameVerts = new float[sess.TargetNumDispV * 3];
             U0 = new Vector3[sess.TargetNumP];
             UPrev = new Vector3[sess.TargetNumP];
             UPrev2 = new Vector3[sess.TargetNumP];
             UCur = new Vector3[sess.TargetNumP];
+            DynInvPos = new Vector3[sess.TargetNumP];
         }
     }
 
@@ -229,6 +624,7 @@ public static class ClothQaBatchEval {
         var targetFlvMesh = flv.Meshes[targetMeshIdx];
         var targetProbeRt = new ClothQaRunner.ClothSimRuntime(targetCd, targetMeshIdx, targetFlvMesh);
         targetProbeRt.SetRefSkeleton(dstRefW);
+        targetProbeRt.FrictionMinPenM = ClothQaGpuBatch.ParityFrictionMinPenM; // Keep authored rest baseline aligned with GPU & batch workers [Gemini-Web]
         var targetTriList = targetFlvMesh.FaceSets[0].Triangulate(false, false);
         var targetTris = new int[targetTriList.Count];
         for (int i = 0; i < targetTris.Length; i++) targetTris[i] = targetTriList[i];
@@ -274,6 +670,14 @@ public static class ClothQaBatchEval {
             var it = rawAnims[0];
             decodedArr[0] = ClothQaRunner.DecodeAnimContainerToTargetSkeleton(it.cid, it.ac, srcSkel, dstSkel, it.loops, innerParallelThreads: maxThreads, maxFrames: it.maxFrames);
         }
+        ClothQaRunner.AttachWarmupBlendPoses(decodedArr, dstSkel, dstRefW); // [Antigravity]
+
+        var structAudit = ClothQaStructureAudit.AuditDomain(targetProbeRt, targetFlvMesh, dstRefW, dstSkel, pelvisIdx, decodedArr);
+        var loTextureAudit = ClothQaStructureAudit.AuditLoTextureSuffix(opt.PartsBndPath); // v3.8.1 LO _l suffix audit [Antigravity]
+        var geomBasis = targetProbeRt.GetGeomBasis(pelvisIdx);
+
+        // v3.7 A-Pose static fine measurement: hem circumference, ground clearance & 3-band body/collider clearances [Antigravity]
+        object staticMeasureObj = ComputeStaticMeasure(targetProbeRt, dstRefW, pelvisIdx, flv, skinMeshes, decodedArr, dstSkelMap);
 
         var session = new BatchSession {
             PartsBndPath = opt.PartsBndPath,
@@ -287,17 +691,45 @@ public static class ClothQaBatchEval {
             TargetNumDispV = targetProbeRt.NumDispV,
             TargetNumTris = targetTris.Length / 3,
             TargetTris = targetTris,
+            TargetVertWeldIds = BuildWeldedVertIds(targetFlvMesh),
             TargetRootExempt = targetRootExempt,
             PelvisIdx = pelvisIdx,
             RadarStride = Math.Clamp(opt.RadarStride, 1, 4),
             EnableClothCloth = opt.EnableClothCloth,
             EnableRootExempt = opt.EnableRootExempt,
             MaxThreads = maxThreads,
+            ClothHeightSpanMm = (float)structAudit.ClothHeightSpanMm,
             TargetAuthoredMeta = new {
                 name = targetProbeRt.Name,
                 numParticles = targetProbeRt.NumP,
                 numDispVerts = targetProbeRt.NumDispV,
                 numTris = targetTris.Length / 3,
+                clothHeightSpanMm = structAudit.ClothHeightSpanMm,
+                structureAudit = structAudit,
+                loTextureAudit = loTextureAudit,
+                staticMeasure = staticMeasureObj,
+                capabilities = new {
+                    shapeMode = geomBasis.ShapeMode,
+                    azimuthCoverage = Math.Round(geomBasis.AzimuthCoverage, 4),
+                    isOffCenter = geomBasis.IsOffCenter,
+                    numCmpLinks = geomBasis.NumCmpLinks,
+                    numStdLinks = geomBasis.NumStdLinks,
+                    numStrLinks = geomBasis.NumStrLinks,
+                    numBendLinks = geomBasis.NumBendLinks,
+                    bendNonZeroRestCurvCount = geomBasis.BendNonZeroRestCurvCount,
+                    bendVertCount = geomBasis.BendVertCount,
+                    bendHorizCount = geomBasis.BendHorizCount,
+                    lrSetCount = geomBasis.LrSetCount,
+                    lrApplyNormalCount = geomBasis.LrApplyNormalCount,
+                    lrFiniteMaxDCount = geomBasis.LrFiniteMaxDCount,
+                    lrFiniteMinNCount = geomBasis.LrFiniteMinNCount,
+                    lrFiniteMaxNCount = geomBasis.LrFiniteMaxNCount,
+                    authoredParticleRadiusMinMm = Math.Round(geomBasis.AuthoredParticleRadiusMinMm, 3),
+                    authoredParticleRadiusMaxMm = Math.Round(geomBasis.AuthoredParticleRadiusMaxMm, 3),
+                    authoredMaxParticleRadiusMm = Math.Round(geomBasis.AuthoredMaxParticleRadiusMm, 3),
+                    hasNonZeroParticleRadius = geomBasis.HasNonZeroParticleRadius,
+                    hasNonZeroFriction = geomBasis.HasNonZeroFriction,
+                },
                 authoredTmEnabled = targetProbeRt.Sim.m_transferMotionEnabled,
                 authoredTmTransEnabled = targetProbeRt.Sim.m_transferMotionData.m_transferTranslationMotion,
                 authoredTmMinSpeed = targetProbeRt.Sim.m_transferMotionData.m_minTranslationSpeed,
@@ -316,6 +748,7 @@ public static class ClothQaBatchEval {
                 authoredBendStiffMean = Math.Round(targetProbeRt.AuthoredBendStiffMean, 4),
                 authoredStretchStiffMean = Math.Round(targetProbeRt.AuthoredStretchStiffMean, 4),
                 authoredLrStiff = Math.Round(targetProbeRt.AuthoredLrStiff, 4),
+                authoredFrictionMean = Math.Round(targetProbeRt.AuthoredFrictionMean, 4),
                 colliders = Enumerable.Range(0, targetProbeRt.Sim.m_perInstanceCollidables.Count).Select(ci => {
                     var col = targetProbeRt.Sim.m_perInstanceCollidables[ci];
                     int bi = (int)targetProbeRt.Sim.m_collidableTransformMap.m_transformIndices[ci];
@@ -333,6 +766,8 @@ public static class ClothQaBatchEval {
                         radiusA = Math.Round(targetProbeRt.ColRadA[ci], 4),
                         radiusB = Math.Round(targetProbeRt.ColRadB[ci], 4),
                         refCenter = new[] { Math.Round(mid.X, 4), Math.Round(mid.Y, 4), Math.Round(mid.Z, 4) },
+                        refPosA = new[] { Math.Round(wA.X, 4), Math.Round(wA.Y, 4), Math.Round(wA.Z, 4) },
+                        refPosB = new[] { Math.Round(wB.X, 4), Math.Round(wB.Y, 4), Math.Round(wB.Z, 4) },
                     };
                 }).ToList(),
             }
@@ -423,7 +858,10 @@ public static class ClothQaBatchEval {
                 var pa = new Vector3(restPos[lo].X, restPos[lo].Y, restPos[lo].Z);
                 var pb = new Vector3(restPos[hi].X, restPos[hi].Y, restPos[hi].Z);
                 float len = Vector3.Distance(pa, pb);
-                if (len > 1e-4f) edges.Add(new SimEdge { A = lo, B = hi, InvRestLen = 1f / len });
+                if (len > 1e-4f) {
+                    bool isHoriz = (MathF.Abs(pb.Y - pa.Y) / len) < 0.45f;
+                    edges.Add(new SimEdge { A = lo, B = hi, InvRestLen = 1f / len, IsHorizontal = isHoriz });
+                }
             }
             for (int t = 0; t + 2 < simT.Count; t += 3) {
                 AddEdge(simT[t], simT[t + 1]);
@@ -431,6 +869,21 @@ public static class ClothQaBatchEval {
                 AddEdge(simT[t + 2], simT[t]);
             }
             session.VisualEdges = edges.ToArray();
+        }
+
+        // Precompute v3.6 geometry/crease/inversion/zone-bunching topologies (sim + render DispOut) [Antigravity]
+        session.VertEdges = ClothQaStructureAudit.BuildVerticalEdges(targetProbeRt, dstRefW);
+        session.SimDihedralEdges = ClothQaStructureAudit.BuildSimDihedralEdges(targetProbeRt);
+        session.SimZones = ClothQaStructureAudit.BuildSimZoneTopology(targetProbeRt);
+        {
+            int nDv = targetFlvMesh.Vertices.Count;
+            var dispRestPos = new Vector3[nDv];
+            for (int i = 0; i < nDv; i++) dispRestPos[i] = targetFlvMesh.Vertices[i].Position;
+            var isOp5 = new bool[nDv];
+            foreach (int vi in targetProbeRt.GetOp5VertIndices()) if (vi >= 0 && vi < nDv) isOp5[vi] = true;
+            session.DispDihedralEdges = ClothQaStructureAudit.BuildDihedralEdgesFromMesh(dispRestPos, targetTris, v => v >= 0 && v < nDv && !isOp5[v]);
+            session.DispVisualEdges = ClothQaStructureAudit.BuildDispVisualEdges(targetFlvMesh, targetTris, isOp5);
+            session.DispZones = ClothQaStructureAudit.BuildZoneTopology(dispRestPos, targetTris, v => v >= 0 && v < nDv && !isOp5[v]);
         }
 
         // Precompute per-frame TargetRefMinY & spatial pruning AABB (expanded by 0.75m)
@@ -554,8 +1007,7 @@ public static class ClothQaBatchEval {
                     int outF = 0;
                     foreach (var cm in session.Clips) {
                         var dc = cm.Decoded;
-                        rt.ResetToPose(dc.WorldPoses[0]);
-                        for (int s = 0; s < 30; s++) rt.Step(dc.WorldPoses[0], 1f / 60f, updateDisplay: false);
+                        ClothQaRunner.RunClipWarmup(rt, dc); // [Antigravity]
                         for (int f = 0; f < dc.NumFrames; f++) {
                             rt.Step(dc.WorldPoses[f], 1f / 60f, updateDisplay: true);
                             var invR = session.FlatInvRoot[outF];
@@ -592,6 +1044,13 @@ public static class ClothQaBatchEval {
         Parallel.ForEach(bgTasks, pOpts, act => act());
         session.AllBgMeshes.AddRange(bgMeshSlots);
         session.HasBgCloths = bgClothSlots.Count > 0;
+
+        // v3.7: Build universal limb-exposure probes from bind-pose static body meshes [Antigravity]
+        session.LimbProbes = BuildCoveredBodyProbes(
+            targetProbeRt, dstRefW, pelvisIdx, flv, skinMeshes,
+            sIdx => { var bm = session.AllBgMeshes[staticSlots[sIdx]]; return (bm.NumVerts, bm.VertsFlat); },
+            flatSkelW, session.FlatInvRoot, session.PelvisPos, totalFrames
+        );
 
         foreach (var bm in session.AllBgMeshes) {
             session.BgPostSimMeshes.Add(new ClothQaRunner.PostSimMeshData {
@@ -756,7 +1215,8 @@ public static class ClothQaBatchEval {
     static (int hitTris, double areaCm2, double coarseVisCm2) IntersectTargetVsPrebuilt(
         ClothQaRadar.FlatBvh bvhA, float[] vertsA, int[] trisA,
         ClothQaRadar.FlatBvh bvhB, List<StaticMeshFrameData> bgMeshes, int frame,
-        Vector3 pelvis, EvalScratch sc)
+        Vector3 pelvis, EvalScratch sc,
+        double[] colBlameCm2 = null, Vector3[] colModelA = null, Vector3[] colModelB = null, float[] colRadA = null, float[] colRadB = null, bool[] colEn = null, double blameWeight = 1.0)
     {
         if (bvhA.NodeCount == 0 || bvhB.NodeCount == 0) return (0, 0.0, 0.0);
         ref readonly var rA = ref bvhA.Nodes[0];
@@ -839,6 +1299,11 @@ public static class ClothQaBatchEval {
                             double cz = (a0z + a1z + a2z) * (1.0 / 3.0);
                             areaM2 += triArea;
                             coarseM2 += triArea * CoarseVisWeight(cx, cy, cz, pelvis);
+                            if (colBlameCm2 != null && colModelA != null) {
+                                int nearCi = FindNearestCollider(new Vector3((float)cx, (float)cy, (float)cz), colModelA, colModelB, colRadA, colRadB, colEn);
+                                if (nearCi >= 0 && nearCi < colBlameCm2.Length)
+                                    colBlameCm2[nearCi] += triArea * 1e4 * blameWeight;
+                            }
                             break;
                         }
                     }
@@ -866,6 +1331,118 @@ public static class ClothQaBatchEval {
             }
         }
         return (hitCount, areaM2 * 1e4, coarseM2 * 1e4);
+    }
+
+    // v3.8 Track C: Same-domain cloth self-intersection (skips any pair sharing a welded bind-pose vertex, matches GPU exact口径) [Antigravity]
+    static (int hitTris, double areaCm2) IntersectTargetSelfBvh(
+        ClothQaRadar.FlatBvh bvh, float[] verts, int[] tris, int[] weldIds, EvalScratch sc)
+    {
+        if (bvh.NodeCount == 0 || bvh.TriCount < 2) return (0, 0.0);
+        Array.Clear(sc.HitFlagA, 0, sc.HitFlagA.Length);
+        int sp = 0;
+        sc.StackA[sp] = 0;
+        sc.StackB[sp] = 0;
+        sp++;
+
+        int hitCount = 0;
+        double areaM2 = 0.0;
+        var nodes = bvh.Nodes;
+        var tRefs = bvh.Tris;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        double TriAreaM2(int loc) {
+            int tOff = loc * 3;
+            int i0 = tris[tOff] * 3, i1 = tris[tOff + 1] * 3, i2 = tris[tOff + 2] * 3;
+            double ux = verts[i1] - verts[i0], uy = verts[i1 + 1] - verts[i0 + 1], uz = verts[i1 + 2] - verts[i0 + 2];
+            double vx = verts[i2] - verts[i0], vy = verts[i2 + 1] - verts[i0 + 1], vz = verts[i2 + 2] - verts[i0 + 2];
+            double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+            return 0.5 * Math.Sqrt(nx * nx + ny * ny + nz * nz);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void TestPair(in ClothQaRadar.TriRef ta, in ClothQaRadar.TriRef tb) {
+            int locA = ta.LocalTri, locB = tb.LocalTri;
+            if (locA == locB) return;
+            if (sc.HitFlagA[locA] && sc.HitFlagA[locB]) return;
+            if (!ClothQaRadar.BoxesOverlap(ta.MinX, ta.MinY, ta.MinZ, ta.MaxX, ta.MaxY, ta.MaxZ,
+                                           tb.MinX, tb.MinY, tb.MinZ, tb.MaxX, tb.MaxY, tb.MaxZ)) return;
+            int offA = locA * 3, offB = locB * 3;
+            int va0 = tris[offA], va1 = tris[offA + 1], va2 = tris[offA + 2];
+            int vb0 = tris[offB], vb1 = tris[offB + 1], vb2 = tris[offB + 2];
+            int wa0 = weldIds[va0], wa1 = weldIds[va1], wa2 = weldIds[va2];
+            int wb0 = weldIds[vb0], wb1 = weldIds[vb1], wb2 = weldIds[vb2];
+            if (wa0 == wb0 || wa0 == wb1 || wa0 == wb2 ||
+                wa1 == wb0 || wa1 == wb1 || wa1 == wb2 ||
+                wa2 == wb0 || wa2 == wb1 || wa2 == wb2) return;
+
+            int a0 = va0 * 3, a1 = va1 * 3, a2 = va2 * 3;
+            int b0 = vb0 * 3, b1 = vb1 * 3, b2 = vb2 * 3;
+            if (ClothQaRadar.TriTriStrict(
+                verts[a0], verts[a0 + 1], verts[a0 + 2],
+                verts[a1], verts[a1 + 1], verts[a1 + 2],
+                verts[a2], verts[a2 + 1], verts[a2 + 2],
+                verts[b0], verts[b0 + 1], verts[b0 + 2],
+                verts[b1], verts[b1 + 1], verts[b1 + 2],
+                verts[b2], verts[b2 + 1], verts[b2 + 2]))
+            {
+                if (!sc.HitFlagA[locA]) { sc.HitFlagA[locA] = true; hitCount++; areaM2 += TriAreaM2(locA); }
+                if (!sc.HitFlagA[locB]) { sc.HitFlagA[locB] = true; hitCount++; areaM2 += TriAreaM2(locB); }
+            }
+        }
+
+        while (sp > 0) {
+            sp--;
+            int idxA = sc.StackA[sp];
+            int idxB = sc.StackB[sp];
+            ref readonly var nA = ref nodes[idxA];
+            if (idxA == idxB) {
+                if (nA.Count > 0) {
+                    int end = nA.Left + nA.Count;
+                    for (int ia = nA.Left; ia < end; ia++) {
+                        for (int ib = ia + 1; ib < end; ib++) {
+                            TestPair(in tRefs[ia], in tRefs[ib]);
+                        }
+                    }
+                } else {
+                    if (sp + 4 >= sc.StackA.Length) {
+                        Array.Resize(ref sc.StackA, sc.StackA.Length * 2);
+                        Array.Resize(ref sc.StackB, sc.StackB.Length * 2);
+                    }
+                    int l = nA.Left, r = nA.Left + 1;
+                    sc.StackA[sp] = l; sc.StackB[sp] = l; sp++;
+                    sc.StackA[sp] = r; sc.StackB[sp] = r; sp++;
+                    sc.StackA[sp] = l; sc.StackB[sp] = r; sp++;
+                }
+                continue;
+            }
+            ref readonly var nB = ref nodes[idxB];
+            if (!ClothQaRadar.BoxesOverlap(nA.MinX, nA.MinY, nA.MinZ, nA.MaxX, nA.MaxY, nA.MaxZ,
+                                           nB.MinX, nB.MinY, nB.MinZ, nB.MaxX, nB.MaxY, nB.MaxZ)) continue;
+            if (nA.Count > 0 && nB.Count > 0) {
+                int endA = nA.Left + nA.Count, endB = nB.Left + nB.Count;
+                for (int ia = nA.Left; ia < endA; ia++) {
+                    for (int ib = nB.Left; ib < endB; ib++) {
+                        TestPair(in tRefs[ia], in tRefs[ib]);
+                    }
+                }
+            } else {
+                if (sp + 4 >= sc.StackA.Length) {
+                    Array.Resize(ref sc.StackA, sc.StackA.Length * 2);
+                    Array.Resize(ref sc.StackB, sc.StackB.Length * 2);
+                }
+                bool splitA = nA.Count > 0 ? false : (nB.Count > 0 ? true :
+                    ((nA.MaxX - nA.MinX) + (nA.MaxY - nA.MinY) + (nA.MaxZ - nA.MinZ)) >=
+                    ((nB.MaxX - nB.MinX) + (nB.MaxY - nB.MinY) + (nB.MaxZ - nB.MinZ)));
+                if (splitA) {
+                    sc.StackA[sp] = nA.Left;     sc.StackB[sp] = idxB; sp++;
+                    sc.StackA[sp] = nA.Left + 1; sc.StackB[sp] = idxB; sp++;
+                } else {
+                    sc.StackA[sp] = idxA; sc.StackB[sp] = nB.Left;     sp++;
+                    sc.StackA[sp] = idxA; sc.StackB[sp] = nB.Left + 1; sp++;
+                }
+            }
+        }
+        return (hitCount, areaM2 * 1e4);
     }
 
     static double Quantile(List<float> list, double q) {
@@ -951,24 +1528,34 @@ public static class ClothQaBatchEval {
         var rt = sc.Runtime;
         rt.ResetAndApplyOverrides(cand.Overrides, sess.PelvisIdx);
 
-        // Quick 30-step bind-pose settle to measure outward silhouette bulge vs authored (anti-balloon guard for collider opt)
+        // Quick 30-step bind-pose settle to measure outward silhouette bulge & inward collapse vs authored [Antigravity]
         double restBulgeMeanMm = 0.0, restBulgeP95Mm = 0.0, restBulgeMaxMm = 0.0;
+        double restIndentMeanMm = 0.0, restIndentP95Mm = 0.0, restIndentMaxMm = 0.0;
         if (sess.AuthoredRestPos != null && sess.DynParticles.Length > 0) {
             rt.ResetToPose(sess.RefSkelW);
             for (int sf = 0; sf < 30; sf++) rt.Step(sess.RefSkelW, 1f / 60f, updateDisplay: false);
             sc.LagSamples.Clear();
-            double bSum = 0.0;
+            sc.RestIndentSamples.Clear();
+            double bSum = 0.0, inSum = 0.0;
             for (int k = 0; k < sess.DynParticles.Length; k++) {
                 int pi = sess.DynParticles[k];
                 var diff = rt.Pos[pi] - sess.AuthoredRestPos[pi];
-                float outwardMm = MathF.Max(0f, Vector3.Dot(diff, sess.AuthoredRestNorm[pi])) * 1000f;
+                float signedMm = Vector3.Dot(diff, sess.AuthoredRestNorm[pi]) * 1000f;
+                float outwardMm = MathF.Max(0f, signedMm);
+                float inwardMm = MathF.Max(0f, -signedMm);
                 bSum += outwardMm;
+                inSum += inwardMm;
                 if (outwardMm > restBulgeMaxMm) restBulgeMaxMm = outwardMm;
+                if (inwardMm > restIndentMaxMm) restIndentMaxMm = inwardMm;
                 sc.LagSamples.Add(outwardMm);
+                sc.RestIndentSamples.Add(inwardMm);
             }
             restBulgeMeanMm = bSum / sess.DynParticles.Length;
             restBulgeP95Mm = Quantile(sc.LagSamples, 0.95);
+            restIndentMeanMm = inSum / sess.DynParticles.Length;
+            restIndentP95Mm = Quantile(sc.RestIndentSamples, 0.95);
             sc.LagSamples.Clear();
+            sc.RestIndentSamples.Clear();
         }
 
         int numP = sess.TargetNumP;
@@ -986,6 +1573,12 @@ public static class ClothQaBatchEval {
         sc.GlobalLinkStretch.Clear();
         sc.GlobalLinkComp.Clear();
         sc.GlobalHemLift.Clear();
+        sc.GlobalSimZoneMin.Clear();
+        sc.GlobalDispZoneMin.Clear();
+        sc.GlobalDynAreaRatio.Clear();
+        sc.GlobalDynZoneMaxRatio.Clear();
+        sc.GlobalRingStretch.Clear();
+        sc.GlobalLimbExpMm.Clear();
 
         int gNanOrExplode = 0;
         bool abortedExploded = false;
@@ -997,6 +1590,9 @@ public static class ClothQaBatchEval {
         int gClothHitFrames = 0, gClothMaxStreak = 0, gClothStreakGe4 = 0;
         double gClothAreaSum = 0.0, gClothAreaPeak = 0.0, gClothCoarseSum = 0.0, gClothCoarsePeak = 0.0;
 
+        int gSelfHitFrames = 0, gSelfMaxTris = 0;
+        double gSelfAreaSum = 0.0, gSelfAreaPeak = 0.0;
+
         double gMotionLagSum = 0.0; long gMotionLagCnt = 0;
         double gMotionOffsetRefSum = 0.0; long gMotionOffsetRefCnt = 0;
         double gMotionRelVelSum = 0.0; long gMotionRelVelCnt = 0;
@@ -1006,9 +1602,40 @@ public static class ClothQaBatchEval {
         bool hasIdleClip = false;
 
         double gVisStretchMax = 1.0, gVisCompMin = 1.0;
-        long gVisFoldCnt = 0, gVisEdgeTotalCnt = 0;
+        long gVisFoldCnt = 0, gVisExtStretchCnt = 0, gVisEdgeTotalCnt = 0;
         double gLinkStretchMax = 0.0, gLinkCompMax = 0.0;
         long gLrLockCnt = 0, gLrTotalCnt = 0;
+
+        // v3.6 anti-bunching / anti-inversion / sim & disp crease accumulators [Antigravity]
+        long gHemInvCnt = 0, gHemInvTotal = 0;
+        double gHemInvMaxMm = 0.0;
+        long gSimCreaseCnt = 0, gSimDihedralTotal = 0;
+        int gSimCreasePeakEdges = 0;
+        int gSimZoneBunchFrames = 0, gSimZoneEvalFrames = 0;
+        double gSimZoneMinRatio = 1.0;
+        long gDispCreaseCnt = 0, gDispDihedralTotal = 0;
+        int gDispCreasePeakEdges = 0;
+        long gDispExtStretchCnt = 0, gDispEdgeTotal = 0;
+        double gDispStretchMax = 1.0;
+        double gDispZoneMinRatio = 1.0;
+        var zoneCurArea = new float[4];
+
+        // v3.7: limb_exposure, dynamic_area_bulge, ring_stretch/tear, pop_frames + collider blame [Antigravity]
+        int gPopFrames = 0, gMotionStepFrames = 0;
+        double gPopMaxMm = 0.0;
+        long gRingTearCnt = 0, gRingEdgeTotal = 0;
+        double gRingStretchMax = 1.0;
+        double gDynAreaMaxRatio = 1.0, gDynZoneMaxRatio = 1.0;
+        long gLimbExpCnt = 0, gLimbExpTotal = 0;
+        double gLimbExpMaxMm = 0.0;
+        bool limbExpEnabled = sess.LimbProbes != null && sess.LimbProbes.Enabled;
+        int nLimbProbes = limbExpEnabled ? sess.LimbProbes.NumProbes : 0;
+        int nCols = rt.Sim.m_perInstanceCollidables.Count;
+        var colContactCounts = new long[nCols];
+        var colBodyBlameCm2 = new double[nCols];
+        var colLimbBlameMm = new double[nCols];
+        var colModelA = new Vector3[nCols];
+        var colModelB = new Vector3[nCols];
 
         double gGroundPenMaxMm = 0.0; int gGroundPenFrames = 0;
         double gGroundExcessMaxMm = 0.0; int gGroundExcessFrames = 0;
@@ -1024,8 +1651,7 @@ public static class ClothQaBatchEval {
         int globalF = 0;
         foreach (var cm in sess.Clips) {
             var dc = cm.Decoded;
-            rt.ResetToPose(dc.WorldPoses[0]);
-            for (int s = 0; s < 30; s++) rt.Step(dc.WorldPoses[0], 1f / 60f, updateDisplay: false);
+            ClothQaRunner.RunClipWarmup(rt, dc); // [Antigravity]
 
             var invRoot0 = sess.FlatInvRoot[globalF];
             for (int i = 0; i < numP; i++) {
@@ -1048,6 +1674,8 @@ public static class ClothQaBatchEval {
             double cBodyAreaSum = 0.0, cBodyAreaPeak = 0.0, cBodyCoarseSum = 0.0, cBodyCoarsePeak = 0.0;
             int cClothHitFrames = 0, cClothCurStreak = 0, cClothMaxStreak = 0, cClothStreakGe4 = 0;
             double cClothAreaSum = 0.0, cClothAreaPeak = 0.0, cClothCoarseSum = 0.0, cClothCoarsePeak = 0.0;
+            int cSelfHitFrames = 0, cSelfMaxTris = 0, cSelfPeakFrame = -1;
+            double cSelfAreaSum = 0.0, cSelfAreaPeak = 0.0;
 
             double cLagSum = 0.0; long cLagCnt = 0;
             double cRelStepSum = 0.0; long cRelStepCnt = 0;
@@ -1060,6 +1688,16 @@ public static class ClothQaBatchEval {
             double cGroundPenMaxMm = 0.0; int cGroundPenFrames = 0;
             double cGroundExcessMaxMm = 0.0; int cGroundExcessFrames = 0;
             double cHemLiftMaxMm = 0.0;
+            double cHemInvMaxMm = 0.0;
+            int cSimCreasePeak = 0, cDispCreasePeak = 0;
+            double cSimZoneMin = 1.0, cDispZoneMin = 1.0;
+            int cPopFrames = 0;
+            double cPopMaxMm = 0.0, cRingStretchMax = 1.0;
+            double cDynAreaMax = 1.0, cDynZoneMax = 1.0;
+            long cLimbExpCnt = 0, cLimbExpTotal = 0;
+            double cLimbExpMaxMm = 0.0;
+            int cBodyPeakFrame = -1, cLimbPeakFrame = -1, cDynAreaPeakFrame = -1, cRingPeakFrame = -1, cPopPeakFrame = -1;
+            double cLimbFramePeakMm = 0.0;
 
             int tailStart = Math.Max(0, dc.NumFrames - Math.Min(12, dc.NumFrames));
             double tailSettleSqSum = 0.0; long tailSettleCnt = 0;
@@ -1077,6 +1715,7 @@ public static class ClothQaBatchEval {
                 // 1. Stability & dynamic particle kinematics (ALWAYS exact 60Hz!)
                 bool frameExploded = false;
                 float frameSimMinY = float.PositiveInfinity;
+                float frameMaxStepMm = 0f;
                 for (int k = 0; k < nDyn; k++) {
                     int pi = sess.DynParticles[k];
                     var pInv = Vector3.Transform(rt.Pos[pi], invR);
@@ -1084,6 +1723,7 @@ public static class ClothQaBatchEval {
                         frameExploded = true;
                         break;
                     }
+                    sc.DynInvPos[k] = pInv;
                     float distPelvis = Vector3.Distance(pInv, pelvis);
                     if (distPelvis > gMaxPelvisDistM) gMaxPelvisDistM = distPelvis;
                     if (distPelvis > 3.5f) {
@@ -1110,6 +1750,7 @@ public static class ClothQaBatchEval {
                         float stepMm = Vector3.Distance(u, sc.UPrev[pi]) * 1000f;
                         cRelStepSum += stepMm; cRelStepCnt++;
                         if (stepMm > cRelStepMaxMm) cRelStepMaxMm = stepMm;
+                        if (stepMm > frameMaxStepMm) frameMaxStepMm = stepMm;
                         if (cm.IsIdle) {
                             gIdleJitterSum += stepMm; gIdleJitterCnt++;
                             if (stepMm > gIdleMaxJitterMm) gIdleMaxJitterMm = stepMm;
@@ -1175,7 +1816,30 @@ public static class ClothQaBatchEval {
                     sc.UPrev[pi] = sc.UCur[pi];
                 }
 
-                // Recipe-agnostic visual edge length ratio (L / L_bind: 1.0 = unstretched, >1.25 = rubber-band, <0.65 = folded crease)
+                // v3.7: Pop / transient teleport frame capture (> 80mm per-frame jump on non-idle frames) + collider contacts [Antigravity]
+                if (!cm.IsIdle && nCols > 0) {
+                    for (int ci = 0; ci < nCols; ci++) colContactCounts[ci] += rt.LastColHits[ci];
+                }
+                bool colEndpointsReady = false;
+                void EnsureColEndpoints() {
+                    if (colEndpointsReady || nCols == 0) return;
+                    for (int ci = 0; ci < nCols; ci++) {
+                        colModelA[ci] = Vector3.Transform(rt.ColCurA[ci], invR);
+                        colModelB[ci] = Vector3.Transform(rt.ColCurB[ci], invR);
+                    }
+                    colEndpointsReady = true;
+                }
+                if (!cm.IsIdle && f >= 1) {
+                    gMotionStepFrames++;
+                    if (frameMaxStepMm > cPopMaxMm) { cPopMaxMm = frameMaxStepMm; cPopPeakFrame = f; }
+                    if (frameMaxStepMm > gPopMaxMm) gPopMaxMm = frameMaxStepMm;
+                    if (frameMaxStepMm > 80.0f) {
+                        cPopFrames++;
+                        gPopFrames++;
+                    }
+                }
+
+                // Recipe-agnostic visual edge length ratio + v3.7 ring_stretch/tear [Antigravity]
                 if ((f & 1) == 0) {
                     for (int e = 0; e < nEdges; e++) {
                         ref readonly var eg = ref sess.VisualEdges[e];
@@ -1186,9 +1850,146 @@ public static class ClothQaBatchEval {
                         if (ratio < cVisCompMin) cVisCompMin = ratio;
                         if (ratio < gVisCompMin) gVisCompMin = ratio;
                         if (ratio < 0.65f) { cVisFoldCnt++; gVisFoldCnt++; }
+                        if (ratio > 1.60f) { gVisExtStretchCnt++; }
                         if ((f & 3) == 0) {
                             sc.VisEdgeSamples.Add(ratio);
                             sc.GlobalVisEdge.Add(ratio);
+                        }
+                        if (!cm.IsIdle && eg.IsHorizontal) {
+                            gRingEdgeTotal++;
+                            if (ratio > cRingStretchMax) { cRingStretchMax = ratio; cRingPeakFrame = f; }
+                            if (ratio > gRingStretchMax) gRingStretchMax = ratio;
+                            if (ratio > 2.20f) gRingTearCnt++;
+                            sc.GlobalRingStretch.Add(ratio);
+                        }
+                    }
+
+                    // v3.7: Universal local-axis limb_exposure check (30Hz non-idle frames, exact parity with GPU) [Antigravity]
+                    if (!cm.IsIdle && limbExpEnabled) {
+                        var axis = sess.LimbProbes.ProbeRefAxis[globalF];
+                        int pBase = globalF * nLimbProbes;
+                        for (int prIdx = 0; prIdx < nLimbProbes; prIdx++) {
+                            var p = sess.LimbProbes.ProbePosFlat[pBase + prIdx];
+                            float dx = p.X - axis.X;
+                            float dz = p.Z - axis.Z;
+                            float rProbe = MathF.Sqrt(dx * dx + dz * dz);
+                            float expMm = 0f;
+                            if (rProbe >= 0.015f) {
+                                float invRProbe = 1f / rProbe;
+                                float ux = dx * invRProbe;
+                                float uz = dz * invRProbe;
+                                float rClothMax = 0f;
+                                bool found = false;
+                                for (int k = 0; k < nDyn; k++) {
+                                    var q = sc.DynInvPos[k];
+                                    if (MathF.Abs(q.Y - p.Y) > 0.14f) continue;
+                                    float cdx = q.X - axis.X;
+                                    float cdz = q.Z - axis.Z;
+                                    float rC = MathF.Sqrt(cdx * cdx + cdz * cdz);
+                                    if (rC > 1e-4f && ((cdx * ux + cdz * uz) / rC) >= 0.88f) {
+                                        found = true;
+                                        if (rC > rClothMax) rClothMax = rC;
+                                    }
+                                }
+                                if (found) {
+                                    float diffM = rProbe - rClothMax;
+                                    if (diffM > 0.015f) expMm = diffM * 1000f;
+                                } else if (p.Y >= frameSimMinY - 0.02f) {
+                                    expMm = MathF.Min(150f, rProbe * 1000f);
+                                }
+                            }
+                            cLimbExpTotal++; gLimbExpTotal++;
+                            if (expMm > 0f) {
+                                cLimbExpCnt++; gLimbExpCnt++;
+                                if (nCols > 0) {
+                                    EnsureColEndpoints();
+                                    int nearCi = FindNearestCollider(p, colModelA, colModelB, rt.ColRadA, rt.ColRadB, rt.CollidableEnabled);
+                                    if (nearCi >= 0 && nearCi < nCols) colLimbBlameMm[nearCi] += expMm;
+                                }
+                            }
+                            if (expMm > cLimbExpMaxMm) cLimbExpMaxMm = expMm;
+                            if (expMm > cLimbFramePeakMm) { cLimbFramePeakMm = expMm; cLimbPeakFrame = f; }
+                            if (expMm > gLimbExpMaxMm) gLimbExpMaxMm = expMm;
+                            sc.GlobalLimbExpMm.Add(expMm);
+                        }
+                    }
+
+                    // v3.6: Hem inversion monitor (lower particle flipped >5mm above its upper neighbor in model +Y)
+                    if (!cm.IsIdle && sess.VertEdges != null && sess.VertEdges.Length > 0) {
+                        var vEdges = sess.VertEdges;
+                        for (int vi = 0; vi < vEdges.Length; vi++) {
+                            ref readonly var ve = ref vEdges[vi];
+                            float yLo = Vector3.Transform(rt.Pos[ve.Lower], invR).Y;
+                            float yUp = Vector3.Transform(rt.Pos[ve.Upper], invR).Y;
+                            float invMm = (yLo - yUp) * 1000f;
+                            gHemInvTotal++;
+                            if (invMm > 5.0f) gHemInvCnt++;
+                            if (invMm > cHemInvMaxMm) cHemInvMaxMm = invMm;
+                            if (invMm > gHemInvMaxMm) gHemInvMaxMm = invMm;
+                        }
+                    }
+                }
+
+                // v3.6: Sim-mesh dihedral crease + spatial zone area retention (every 4th motion frame, exact parity with GPU)
+                if (!cm.IsIdle && (f & 3) == 0) {
+                    if (sess.SimDihedralEdges != null && sess.SimDihedralEdges.Length > 0) {
+                        var sDeh = sess.SimDihedralEdges;
+                        int frameCreases = 0;
+                        for (int di = 0; di < sDeh.Length; di++) {
+                            ref readonly var de = ref sDeh[di];
+                            Vector3 pA = rt.Pos[de.A], pB = rt.Pos[de.B], pC = rt.Pos[de.C], pD = rt.Pos[de.D];
+                            Vector3 n1 = Vector3.Cross(pB - pA, pC - pA);
+                            Vector3 n2 = Vector3.Cross(pA - pB, pD - pB);
+                            float l1 = n1.Length(), l2 = n2.Length();
+                            if (l1 < 1e-7f || l2 < 1e-7f) continue;
+                            float dot = Math.Clamp(Vector3.Dot(n1, n2) / (l1 * l2) * de.FlipSign, -1f, 1f);
+                            float deg = MathF.Acos(dot) * (180f / MathF.PI);
+                            float delta = MathF.Abs(deg - de.RestAngleDeg);
+                            gSimDihedralTotal++;
+                            if ((deg > 110f && delta > 45f) || (deg > 135f && delta > 25f)) {
+                                gSimCreaseCnt++;
+                                frameCreases++;
+                            }
+                        }
+                        if (frameCreases > cSimCreasePeak) cSimCreasePeak = frameCreases;
+                        if (frameCreases > gSimCreasePeakEdges) gSimCreasePeakEdges = frameCreases;
+                    }
+                    if (sess.SimZones != null && sess.SimZones.ActiveZoneCount > 0) {
+                        zoneCurArea[0] = zoneCurArea[1] = zoneCurArea[2] = zoneCurArea[3] = 0f;
+                        var zTris = sess.SimZones.Tris;
+                        for (int ti = 0; ti < zTris.Length; ti++) {
+                            ref readonly var zt = ref zTris[ti];
+                            zoneCurArea[zt.Zone] += 0.5f * Vector3.Cross(rt.Pos[zt.B] - rt.Pos[zt.A], rt.Pos[zt.C] - rt.Pos[zt.A]).Length();
+                        }
+                        float minZR = 10f;
+                        float maxZR = 0f;
+                        float sumCurA = 0f, sumRestA = 0f;
+                        for (int z = 0; z < 4; z++) {
+                            float ra = sess.SimZones.ZoneRestArea[z];
+                            if (ra > 1e-6f) {
+                                sumCurA += zoneCurArea[z];
+                                sumRestA += ra;
+                                float r = zoneCurArea[z] / ra;
+                                if (r < minZR) minZR = r;
+                                if (r > maxZR) maxZR = r;
+                            }
+                        }
+                        if (minZR < 9f) {
+                            gSimZoneEvalFrames++;
+                            if (minZR < 0.72f) gSimZoneBunchFrames++;
+                            if (minZR < cSimZoneMin) cSimZoneMin = minZR;
+                            if (minZR < gSimZoneMinRatio) gSimZoneMinRatio = minZR;
+                            sc.GlobalSimZoneMin.Add(minZR);
+                        }
+                        // v3.7: Dynamic area bulge (total & max-zone expansion ratio) [Antigravity]
+                        if (sumRestA > 1e-6f) {
+                            float totR = sumCurA / sumRestA;
+                            if (totR > cDynAreaMax) { cDynAreaMax = totR; cDynAreaPeakFrame = f; }
+                            if (totR > gDynAreaMaxRatio) gDynAreaMaxRatio = totR;
+                            if (maxZR > cDynZoneMax) cDynZoneMax = maxZR;
+                            if (maxZR > gDynZoneMaxRatio) gDynZoneMaxRatio = maxZR;
+                            sc.GlobalDynAreaRatio.Add(totR);
+                            sc.GlobalDynZoneMaxRatio.Add(maxZR);
                         }
                     }
                 }
@@ -1239,12 +2040,84 @@ public static class ClothQaBatchEval {
                     }
                 }
                 if (runRadarThisFrame) {
+                    // v3.6: Render-mesh DispOut hard crease, extreme stretch & local zone area retention (Stage 2 finals)
+                    if (!cm.IsIdle && (f & 1) == 0) {
+                        var dv = sc.DispFrameVerts;
+                        if (sess.DispDihedralEdges != null && sess.DispDihedralEdges.Length > 0) {
+                            var dDeh = sess.DispDihedralEdges;
+                            int dCreases = 0;
+                            for (int di = 0; di < dDeh.Length; di++) {
+                                ref readonly var de = ref dDeh[di];
+                                int ia = de.A * 3, ib = de.B * 3, ic = de.C * 3, id = de.D * 3;
+                                Vector3 pA = new(dv[ia], dv[ia + 1], dv[ia + 2]);
+                                Vector3 pB = new(dv[ib], dv[ib + 1], dv[ib + 2]);
+                                Vector3 pC = new(dv[ic], dv[ic + 1], dv[ic + 2]);
+                                Vector3 pD = new(dv[id], dv[id + 1], dv[id + 2]);
+                                Vector3 n1 = Vector3.Cross(pB - pA, pC - pA);
+                                Vector3 n2 = Vector3.Cross(pA - pB, pD - pB);
+                                float l1 = n1.Length(), l2 = n2.Length();
+                                if (l1 < 1e-7f || l2 < 1e-7f) continue;
+                                float dot = Math.Clamp(Vector3.Dot(n1, n2) / (l1 * l2) * de.FlipSign, -1f, 1f);
+                                float deg = MathF.Acos(dot) * (180f / MathF.PI);
+                                float delta = MathF.Abs(deg - de.RestAngleDeg);
+                                gDispDihedralTotal++;
+                                if ((deg > 115f && delta > 55f) || (deg > 140f && delta > 30f)) {
+                                    gDispCreaseCnt++;
+                                    dCreases++;
+                                }
+                            }
+                            if (dCreases > cDispCreasePeak) cDispCreasePeak = dCreases;
+                            if (dCreases > gDispCreasePeakEdges) gDispCreasePeakEdges = dCreases;
+                        }
+                        if (sess.DispVisualEdges != null && sess.DispVisualEdges.Length > 0) {
+                            var dEdges = sess.DispVisualEdges;
+                            for (int ei = 0; ei < dEdges.Length; ei++) {
+                                ref readonly var de = ref dEdges[ei];
+                                int ia = de.A * 3, ib = de.B * 3;
+                                float dx = dv[ia] - dv[ib], dy = dv[ia + 1] - dv[ib + 1], dz = dv[ia + 2] - dv[ib + 2];
+                                float ratio = MathF.Sqrt(dx * dx + dy * dy + dz * dz) * de.InvRestLen;
+                                gDispEdgeTotal++;
+                                if (ratio > gDispStretchMax) gDispStretchMax = ratio;
+                                if (ratio > 1.80f) gDispExtStretchCnt++;
+                            }
+                        }
+                        if (sess.DispZones != null && sess.DispZones.ActiveZoneCount > 0) {
+                            zoneCurArea[0] = zoneCurArea[1] = zoneCurArea[2] = zoneCurArea[3] = 0f;
+                            var dTris = sess.DispZones.Tris;
+                            for (int ti = 0; ti < dTris.Length; ti++) {
+                                ref readonly var zt = ref dTris[ti];
+                                int ia = zt.A * 3, ib = zt.B * 3, ic = zt.C * 3;
+                                Vector3 pA = new(dv[ia], dv[ia + 1], dv[ia + 2]);
+                                Vector3 pB = new(dv[ib], dv[ib + 1], dv[ib + 2]);
+                                Vector3 pC = new(dv[ic], dv[ic + 1], dv[ic + 2]);
+                                zoneCurArea[zt.Zone] += 0.5f * Vector3.Cross(pB - pA, pC - pA).Length();
+                            }
+                            float minZR = 10f;
+                            for (int z = 0; z < 4; z++) {
+                                float ra = sess.DispZones.ZoneRestArea[z];
+                                if (ra > 1e-6f) {
+                                    float r = zoneCurArea[z] / ra;
+                                    if (r < minZR) minZR = r;
+                                }
+                            }
+                            if (minZR < 9f) {
+                                if (minZR < cDispZoneMin) cDispZoneMin = minZR;
+                                if (minZR < gDispZoneMinRatio) gDispZoneMinRatio = minZR;
+                                sc.GlobalDispZoneMin.Add(minZR);
+                            }
+                        }
+                    }
+
                     PopulateTargetFrameBvh(sc.TargetBvh, sc.DispFrameVerts, sess.TargetTris, sess.TargetRootExempt, sess.TargetNumTris);
 
                     int stepW = Math.Min(stride, dc.NumFrames - f);
+                    if (!cm.IsIdle && nCols > 0) EnsureColEndpoints();
                     var (bHits, bArea, bCoarse) = IntersectTargetVsPrebuilt(
                         sc.TargetBvh, sc.DispFrameVerts, sess.TargetTris,
-                        sess.BodyBvhs[globalF], sess.AllBgMeshes, globalF, pelvis, sc);
+                        sess.BodyBvhs[globalF], sess.AllBgMeshes, globalF, pelvis, sc,
+                        colBlameCm2: (!cm.IsIdle && nCols > 0) ? colBodyBlameCm2 : null,
+                        colModelA: colModelA, colModelB: colModelB,
+                        colRadA: rt.ColRadA, colRadB: rt.ColRadB, colEn: rt.CollidableEnabled, blameWeight: stepW);
                     if (bHits > 0) {
                         cBodyHitFrames += stepW; gBodyHitFrames += stepW;
                         cBodyCurStreak += stepW;
@@ -1254,7 +2127,7 @@ public static class ClothQaBatchEval {
                         if (bArea > cBodyAreaPeak) cBodyAreaPeak = bArea;
                         if (bArea > gBodyAreaPeak) gBodyAreaPeak = bArea;
                         cBodyCoarseSum += bCoarse * stepW; gBodyCoarseSum += bCoarse * stepW;
-                        if (bCoarse > cBodyCoarsePeak) cBodyCoarsePeak = bCoarse;
+                        if (bCoarse > cBodyCoarsePeak) { cBodyCoarsePeak = bCoarse; cBodyPeakFrame = f; }
                         if (bCoarse > gBodyCoarsePeak) gBodyCoarsePeak = bCoarse;
                     } else {
                         if (cBodyCurStreak >= 4) { cBodyStreakGe4 += cBodyCurStreak; gBodyStreakGe4 += cBodyCurStreak; }
@@ -1280,6 +2153,17 @@ public static class ClothQaBatchEval {
                             if (cClothCurStreak >= 4) { cClothStreakGe4 += cClothCurStreak; gClothStreakGe4 += cClothCurStreak; }
                             cClothCurStreak = 0;
                         }
+                    }
+
+                    // v3.8 Track C: Same-domain cloth self-intersection (non-adjacent active triangles) [Antigravity]
+                    var (sHits, sArea) = IntersectTargetSelfBvh(sc.TargetBvh, sc.DispFrameVerts, sess.TargetTris, sess.TargetVertWeldIds, sc);
+                    if (sHits > 0) {
+                        cSelfHitFrames += stepW; gSelfHitFrames += stepW;
+                        if (sHits > cSelfMaxTris) cSelfMaxTris = sHits;
+                        if (sHits > gSelfMaxTris) gSelfMaxTris = sHits;
+                        cSelfAreaSum += sArea * stepW; gSelfAreaSum += sArea * stepW;
+                        if (sArea > cSelfAreaPeak) { cSelfAreaPeak = sArea; cSelfPeakFrame = f; }
+                        if (sArea > gSelfAreaPeak) gSelfAreaPeak = sArea;
                     }
                 }
 
@@ -1318,6 +2202,12 @@ public static class ClothQaBatchEval {
                 cloth_coarse_vis_peak = R4(cClothCoarsePeak),
                 cloth_max_streak_frames = Math.Min(dc.NumFrames, cClothMaxStreak),
                 cloth_streak_ge4_frames = Math.Min(dc.NumFrames, cClothStreakGe4),
+                self_hit_frames = Math.Min(dc.NumFrames, cSelfHitFrames),
+                self_hit_ratio = R4(Math.Min(1.0, (double)cSelfHitFrames / Math.Max(1, dc.NumFrames))),
+                self_hit_area_cm2 = R4(cSelfAreaSum / Math.Max(1, dc.NumFrames)),
+                self_hit_area_peak_cm2 = R4(cSelfAreaPeak),
+                self_hit_max_tris = cSelfMaxTris,
+                self_peak_frame = cSelfPeakFrame,
                 lag_swing_mean_mm = R4(cLagCnt > 0 ? cLagSum / cLagCnt : 0.0),
                 lag_swing_p90_mm = R4(Quantile(sc.LagSamples, 0.90)),
                 rel_step_mean_mm = R4(cRelStepCnt > 0 ? cRelStepSum / cRelStepCnt : 0.0),
@@ -1338,6 +2228,24 @@ public static class ClothQaBatchEval {
                 ground_pen_excess_frames = cGroundExcessFrames,
                 hem_lift_p95_mm = R4(Quantile(sc.HemLiftSamples, 0.95)),
                 hem_lift_max_mm = R4(cHemLiftMaxMm),
+                hem_invert_max_mm = R4(cHemInvMaxMm),
+                sim_crease_peak_edges = cSimCreasePeak,
+                sim_min_zone_area_min = R4(cSimZoneMin),
+                disp_crease_peak_edges = cDispCreasePeak,
+                disp_min_zone_area_min = R4(cDispZoneMin),
+                // v3.7 per-clip metrics & peak frames [Antigravity]
+                pop_frames = cPopFrames,
+                pop_max_mm = R4(cPopMaxMm),
+                pop_peak_frame = cPopPeakFrame,
+                ring_stretch_max = R4(cRingStretchMax),
+                ring_peak_frame = cRingPeakFrame,
+                dyn_area_max_ratio = R4(cDynAreaMax),
+                dyn_area_peak_frame = cDynAreaPeakFrame,
+                dyn_zone_max_ratio = R4(cDynZoneMax),
+                limb_exposure_ratio = R4(cLimbExpTotal > 0 ? (double)cLimbExpCnt / cLimbExpTotal : 0.0),
+                limb_exposure_max_mm = R4(cLimbExpMaxMm),
+                limb_peak_frame = cLimbPeakFrame,
+                body_peak_frame = cBodyPeakFrame,
                 end_settle_err_mm = R4(endSettleRmsMm),
                 end_cross_midline_ratio = R4(endCrossRatio),
             });
@@ -1418,6 +2326,13 @@ public static class ClothQaBatchEval {
                 cloth_max_streak_frames = Math.Min(tf, gClothMaxStreak),
                 cloth_streak_ge4_frames = Math.Min(tf, gClothStreakGe4),
 
+                self_hit_frames = Math.Min(tf, gSelfHitFrames),
+                self_hit_ratio = R4(Math.Min(1.0, (double)gSelfHitFrames / tf)),
+                self_hit_area_cm2 = R4(gSelfAreaSum / tf),
+                self_hit_area_sum_cm2 = R4(gSelfAreaSum),
+                self_hit_area_peak_cm2 = R4(gSelfAreaPeak),
+                self_hit_max_tris = gSelfMaxTris,
+
                 lag_swing_mean_mm = R4(gMotionLagCnt > 0 ? gMotionLagSum / gMotionLagCnt : 0.0),
                 lag_swing_p90_mm = R4(Quantile(sc.GlobalMotionLag, 0.90)),
                 offset_from_ref_mean_mm = R4(gMotionOffsetRefCnt > 0 ? gMotionOffsetRefSum / gMotionOffsetRefCnt : 0.0),
@@ -1431,12 +2346,30 @@ public static class ClothQaBatchEval {
                 rest_bulge_mean_mm = R4(restBulgeMeanMm),
                 rest_bulge_p95_mm = R4(restBulgeP95Mm),
                 rest_bulge_max_mm = R4(restBulgeMaxMm),
+                rest_indent_mean_mm = R4(restIndentMeanMm),
+                rest_indent_p95_mm = R4(restIndentP95Mm),
+                rest_indent_max_mm = R4(restIndentMaxMm),
+                cloth_height_span_mm = R4(sess.ClothHeightSpanMm),
 
                 visual_stretch_p95_ratio = R4(Quantile(sc.GlobalVisEdge, 0.95)),
                 visual_stretch_max_ratio = R4(gVisStretchMax),
                 visual_comp_p05_ratio = R4(Quantile(sc.GlobalVisEdge, 0.05)),
                 visual_comp_min_ratio = R4(gVisCompMin),
                 fold_crease_ratio = R4(gVisEdgeTotalCnt > 0 ? (double)gVisFoldCnt / gVisEdgeTotalCnt : 0.0),
+                sim_extreme_stretch_ratio = R4(gVisEdgeTotalCnt > 0 ? (double)gVisExtStretchCnt / gVisEdgeTotalCnt : 0.0),
+                hem_invert_ratio = R4(gHemInvTotal > 0 ? (double)gHemInvCnt / gHemInvTotal : 0.0),
+                hem_invert_max_mm = R4(gHemInvMaxMm),
+                sim_crease_ratio = R4(gSimDihedralTotal > 0 ? (double)gSimCreaseCnt / gSimDihedralTotal : 0.0),
+                sim_crease_peak_edges = gSimCreasePeakEdges,
+                sim_min_zone_area_p05 = R4(sc.GlobalSimZoneMin.Count > 0 ? Quantile(sc.GlobalSimZoneMin, 0.05) : 1.0),
+                sim_min_zone_area_min = R4(gSimZoneMinRatio),
+                sim_local_bunch_frame_ratio = R4(gSimZoneEvalFrames > 0 ? (double)gSimZoneBunchFrames / gSimZoneEvalFrames : 0.0),
+                disp_crease_ratio = R4(gDispDihedralTotal > 0 ? (double)gDispCreaseCnt / gDispDihedralTotal : 0.0),
+                disp_crease_peak_edges = gDispCreasePeakEdges,
+                disp_extreme_stretch_ratio = R4(gDispEdgeTotal > 0 ? (double)gDispExtStretchCnt / gDispEdgeTotal : 0.0),
+                disp_stretch_max_ratio = R4(gDispStretchMax),
+                disp_min_zone_area_p05 = R4(sc.GlobalDispZoneMin.Count > 0 ? Quantile(sc.GlobalDispZoneMin, 0.05) : 1.0),
+                disp_min_zone_area_min = R4(gDispZoneMinRatio),
                 link_stretch_excess_p95 = R4(Quantile(sc.GlobalLinkStretch, 0.95)),
                 link_stretch_excess_max = R4(gLinkStretchMax),
                 link_comp_p95 = R4(Quantile(sc.GlobalLinkComp, 0.95)),
@@ -1453,6 +2386,30 @@ public static class ClothQaBatchEval {
                 turn_cross_midline_ratio = R4(turnCrossFinal),
                 end_settle_err_all_mm = R4(gAllEndSettleClipCnt > 0 ? gAllEndSettleErrSum / gAllEndSettleClipCnt : 0.0),
                 end_cross_midline_all_ratio = R4(gAllEndCrossMidMax),
+
+                // v3.7 universal judges [Antigravity]
+                pop_frames = gPopFrames,
+                pop_frame_ratio = R4(gMotionStepFrames > 0 ? (double)gPopFrames / gMotionStepFrames : 0.0),
+                pop_max_mm = R4(gPopMaxMm),
+                ring_stretch_p99 = R4(sc.GlobalRingStretch.Count > 0 ? Quantile(sc.GlobalRingStretch, 0.99) : 1.0),
+                ring_stretch_max = R4(gRingStretchMax),
+                ring_tear_ratio = R4(gRingEdgeTotal > 0 ? (double)gRingTearCnt / gRingEdgeTotal : 0.0),
+                dyn_area_p95_ratio = R4(sc.GlobalDynAreaRatio.Count > 0 ? Quantile(sc.GlobalDynAreaRatio, 0.95) : 1.0),
+                dyn_area_max_ratio = R4(gDynAreaMaxRatio),
+                dyn_zone_max_p95_ratio = R4(sc.GlobalDynZoneMaxRatio.Count > 0 ? Quantile(sc.GlobalDynZoneMaxRatio, 0.95) : 1.0),
+                dyn_zone_max_ratio = R4(gDynZoneMaxRatio),
+                limb_exposure_enabled = limbExpEnabled,
+                limb_exposure_probes = nLimbProbes,
+                limb_exposure_ratio = R4(gLimbExpTotal > 0 ? (double)gLimbExpCnt / gLimbExpTotal : 0.0),
+                limb_exposure_p95_mm = R4(sc.GlobalLimbExpMm.Count > 0 ? Quantile(sc.GlobalLimbExpMm, 0.95) : 0.0),
+                limb_exposure_max_mm = R4(gLimbExpMaxMm),
+                collider_blame = Enumerable.Range(0, nCols).Select(ci => new {
+                    index = ci,
+                    name = rt.Sim.m_perInstanceCollidables[ci].m_name ?? $"col_{ci}",
+                    contact_hits = colContactCounts[ci],
+                    body_clip_blame_cm2 = R4(colBodyBlameCm2[ci]),
+                    limb_blame_mm = R4(colLimbBlameMm[ci]),
+                }).ToList(),
             },
             per_clip = perClipList,
         };
@@ -1513,6 +2470,28 @@ public static class ClothQaBatchEval {
                 case "bendscale": ov.BendScale = prop.Value.GetSingle(); break;
                 case "localrangescale":
                 case "lrscale": ov.LocalRangeScale = prop.Value.GetSingle(); break;
+                // v3.7 orthogonal fine-tuning knobs [Antigravity]
+                case "vertstiffscale": ov.VertStiffScale = prop.Value.GetSingle(); break;
+                case "ringstiffscale": ov.RingStiffScale = prop.Value.GetSingle(); break;
+                case "tetherstiffscale": ov.TetherStiffScale = prop.Value.GetSingle(); break;
+                case "complenscale": ov.CompLenScale = prop.Value.GetSingle(); break;
+                case "bendvertscale": ov.BendVertScale = prop.Value.GetSingle(); break;
+                case "bendhorizscale": ov.BendHorizScale = prop.Value.GetSingle(); break;
+                case "restcurvscale": ov.RestCurvScale = prop.Value.GetSingle(); break;
+                case "lrdepthslope": ov.LrDepthSlope = prop.Value.GetSingle(); break;
+                case "lrmaxdfrontscale":
+                case "lrfrontscale": ov.LrMaxdFrontScale = prop.Value.GetSingle(); break;
+                case "lrmaxdsidescale":
+                case "lrsidescale": ov.LrMaxdSideScale = prop.Value.GetSingle(); break;
+                case "lrmaxdbackscale":
+                case "lrbackscale": ov.LrMaxdBackScale = prop.Value.GetSingle(); break;
+                case "lrminndeltamm":
+                case "lrminnbackdeltamm": ov.LrMinNDeltaMm = prop.Value.GetSingle(); break;
+                case "lrmaxndeltamm":
+                case "lrmaxnfrontdeltamm": ov.LrMaxNDeltaMm = prop.Value.GetSingle(); break;
+                case "lrstiffscale": ov.LrStiffScale = prop.Value.GetSingle(); break;
+                case "particleradiusdeltamm": ov.ParticleRadiusDeltaMm = prop.Value.GetSingle(); break;
+                case "frictionscale": ov.FrictionScale = prop.Value.GetSingle(); break;
                 case "colliderpatches": ov.ColliderPatches = ClothQaRunner.ParseColliderPatchesJson(prop.Value); break;
             }
         }

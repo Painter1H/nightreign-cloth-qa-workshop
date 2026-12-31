@@ -32,6 +32,7 @@ public static class ClothQaGpuBatch {
         public const uint PLATFORM_VERSION = 0x0901;
         public const uint DEVICE_NAME = 0x102B;
         public const uint DEVICE_MAX_COMPUTE_UNITS = 0x1002;
+        public const uint DEVICE_MAX_MEM_ALLOC_SIZE = 0x1010;
         public const uint DEVICE_GLOBAL_MEM_SIZE = 0x101F;
         public const uint DEVICE_LOCAL_MEM_SIZE = 0x1023;
         public const uint KERNEL_LOCAL_MEM_SIZE = 0x11B2;
@@ -175,6 +176,8 @@ public static class ClothQaGpuBatch {
                 platform = Cl.GetPlatformString(bestPlat, Cl.PLATFORM_NAME),
                 compute_units = (uint)Cl.GetDeviceUlong(bestDev, Cl.DEVICE_MAX_COMPUTE_UNITS),
                 local_mem_kb = Cl.GetDeviceUlong(bestDev, Cl.DEVICE_LOCAL_MEM_SIZE) / 1024UL,
+                global_mem_mb = Math.Round(Cl.GetDeviceUlong(bestDev, Cl.DEVICE_GLOBAL_MEM_SIZE) / (1024.0 * 1024.0), 1),
+                max_mem_alloc_mb = Math.Round(Cl.GetDeviceUlong(bestDev, Cl.DEVICE_MAX_MEM_ALLOC_SIZE) / (1024.0 * 1024.0), 1),
             };
             Console.WriteLine(JsonSerializer.Serialize(info));
             return 0;
@@ -188,7 +191,7 @@ public static class ClothQaGpuBatch {
         public IntPtr Platform, Device, Context, Queue, Program, Kernel;
         public string PlatformName = "", PlatformVersion = "", DeviceName = "";
         public uint ComputeUnits;
-        public ulong GlobalMemBytes, LocalMemBytes, KernelStaticLocalMemBytes;
+        public ulong GlobalMemBytes, MaxMemAllocBytes, LocalMemBytes, KernelStaticLocalMemBytes;
         public long BuildMs;
         public string BuildOptsUsed = "";
 
@@ -222,6 +225,7 @@ public static class ClothQaGpuBatch {
             DeviceName = Cl.GetDeviceString(Device, Cl.DEVICE_NAME);
             ComputeUnits = (uint)Cl.GetDeviceUlong(Device, Cl.DEVICE_MAX_COMPUTE_UNITS);
             GlobalMemBytes = Cl.GetDeviceUlong(Device, Cl.DEVICE_GLOBAL_MEM_SIZE);
+            MaxMemAllocBytes = Cl.GetDeviceUlong(Device, Cl.DEVICE_MAX_MEM_ALLOC_SIZE);
             LocalMemBytes = Cl.GetDeviceUlong(Device, Cl.DEVICE_LOCAL_MEM_SIZE);
 
             var devArr = new[] { Device };
@@ -319,14 +323,14 @@ public static class ClothQaGpuBatch {
     internal struct GpuLrItem {
         public int ParticleIdx, RefIdx;
         public float MaxDist, MinNorm, MaxNorm;
-        public float Pad0, Pad1, Pad2;
+        public float WFront, WSide, WBack; // v3.7: shape-adaptive sector weights (+0 B) [Antigravity]
     }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct GpuLinkItem {
         public int A, B;
         public float RestLen, CompLen, Stiffness;
-        public float Pad0, Pad1, Pad2;
+        public float VertWeight, Pad1, Pad2; // v3.7: vert/ring anisotropy weight (+0 B) [Antigravity]
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -334,12 +338,13 @@ public static class ClothQaGpuBatch {
         public int A, B, C, D;
         public float WA, WB, WC, WD;
         public float BendStiff, RestCurv;
-        public float Pad0, Pad1;
+        public float HingeVertWeight, Pad1; // v3.7: C->D hinge axis weight (+0 B) [Antigravity]
     }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct GpuClipDesc {
         public int StartFrame, NumFrames, IsIdle, IsTurn;
+        public int WarmupStart, WarmupCount, Pad0, Pad1; // [Antigravity]
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -355,18 +360,26 @@ public static class ClothQaGpuBatch {
         public float I20, I21, I22, Itz;
     }
 
+    // Exact 144 B (36 x 4 B, 16-byte aligned) [Antigravity]
     [StructLayout(LayoutKind.Sequential)]
     struct GpuCandParams {
-        public float EffDamping, GravityScale, StretchScale, BendScale, LocalRangeScale;
+        public float EffDamping, GravityScale, StretchScale, BendScale;
+        public float LocalRangeScale;
         public int SubSteps, TmEnabled, TmTransEnabled;
         public float TmMinSpeed, TmMaxSpeed, TmMinBlend, TmMaxBlend;
         public int TmRotEnabled;
-        public float TmRotMinSpeed, TmRotMaxSpeed, TmRotMinBlend, TmRotMaxBlend;
-        public float Pad0, Pad1, Pad2;
+        public float TmRotMinSpeed, TmRotMaxSpeed, TmRotMinBlend;
+        public float TmRotMaxBlend, VertStiffScale, RingStiffScale, TetherStiffScale;
+        public float CompLenScale, BendVertScale, BendHorizScale, RestCurvScale;
+        public float LrDepthSlope, LrFrontScale, LrSideScale, LrBackScale;
+        public float LrMinNDeltaM, LrMaxNDeltaM, LrStiffScale, ParticleRadiusDeltaM;
+        public float FrictionScale;
+        public int HasV37Lr;
+        public float Pad0, Pad1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct GpuCandColGeom {
+    internal struct GpuCandColGeom {
         public float Ax, Ay, Az, RadA;
         public float Bx, By, Bz, RadB;
     }
@@ -374,34 +387,47 @@ public static class ClothQaGpuBatch {
     [StructLayout(LayoutKind.Sequential)]
     internal struct GpuVisEdge {
         public int A, B;
-        public float InvRestLen, Pad;
+        public float InvRestLen, IsHorizontal; // v3.7: 1.0f if |dY|/restLen < 0.45 (+0 B) [Antigravity]
     }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct GpuCandStats {
         public int NanOrExplodeFrames, GroundPenFrames, GroundExcessFrames, LrLockCount, LrTotalCount;
-        public int TailCrossCnt, TailSideTotal, VisFoldCnt, VisEdgeTotal;
+        public int TailCrossCnt, TailSideTotal, VisFoldCnt, VisEdgeTotal, VisExtStretchCnt;
+        public int HemInvCnt, HemInvTotal, SimCreaseCnt, SimDihedralTotal;
+        public int SimCreasePeakEdges, SimZoneBunchFrames, SimZoneEvalFrames;
         public int HasIdleClip;
-        public float MaxPelvisDistM, RestBulgeMeanMm, RestBulgeMaxMm, MotionLagMeanMm;
+        public int PopFrames, MotionStepFrames, RingTearCnt, RingEdgeTotal, LimbExpCnt, LimbExpTotal;
+        public float MaxPelvisDistM, RestBulgeMeanMm, RestBulgeMaxMm, RestIndentMeanMm, RestIndentMaxMm, MotionLagMeanMm;
         public float MotionOffsetRefMeanMm, MotionRelVelMeanMps, JitterMaxMm, IdleJitterMeanMm;
         public float IdleJitterMaxMm, GroundPenMaxMm, GroundExcessMaxMm, HemLiftMaxMm, TurnRecoveryErrMm;
         public float TurnCrossMidlineRatio, FoldCreaseRatio;
+        public float SimExtStretchRatio, HemInvRatio, HemInvMaxMm, SimCreaseRatio, SimZoneMinRatio, SimLocalBunchFrameRatio;
+        public float PopMaxMm, PopFrameRatio, RingStretchMax, RingTearRatio, DynAreaMaxRatio, DynZoneMaxRatio;
+        public float LimbExpRatio, LimbExpMaxMm;
     }
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct GpuRestStats {
-        public float RestBulgeMeanMm, RestBulgeMaxMm, Pad0, Pad1;
+        public float RestBulgeMeanMm, RestBulgeMaxMm, RestIndentMeanMm, RestIndentMaxMm;
     }
 
+    // Exact 208 B (32 int + 20 float = 52 x 4 B, 16-byte aligned) [Antigravity]
     [StructLayout(LayoutKind.Sequential)]
     internal struct GpuClipStats {
         public int NanOrExplodeFrames, GroundPenFrames, LrLockCount, RunFrames;
         public int MotionFrames, IdleFrames, IsTurn, HasTail;
         public int MotionStepFrames, IdleStepFrames, GroundExcessFrames, TailCrossCnt;
-        public int TailSideTotal, VisFoldCnt, VisEdgeTotal, PadI0;
+        public int TailSideTotal, VisFoldCnt, VisEdgeTotal, VisExtStretchCnt;
+        public int HemInvCnt, HemInvTotal, SimCreaseCnt, SimDihedralTotal;
+        public int SimCreasePeakEdges, SimZoneBunchFrames, SimZoneEvalFrames, PopFrames;
+        public int RingTearCnt, RingEdgeTotal, LimbExpCnt, LimbExpTotal;
+        public int PopPeakFrame, RingPeakFrame, DynAreaPeakFrame, LimbPeakFrame; // v3.8 (+0 B) [Antigravity]
         public float MaxPelvisDistM, MotionLagSumMm, MotionOffsetRefSumMm, MotionRelVelSumMps;
         public float JitterMaxMm, IdleJitterSumMm, IdleJitterMaxMm, GroundPenMaxMm;
-        public float GroundExcessMaxMm, HemLiftMaxMm, EndRmsMm, PadF0;
+        public float GroundExcessMaxMm, HemLiftMaxMm, EndRmsMm, HemInvMaxMm;
+        public float SimZoneMinRatio, PopMaxMm, RingStretchMax, DynAreaMaxRatio;
+        public float DynZoneMaxRatio, LimbExpMaxMm, PadF0, PadF1;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -455,24 +481,25 @@ typedef struct {
 typedef struct __attribute__((aligned(16))) {
     int particleIdx, refIdx;
     float maxDist, minNorm, maxNorm;
-    float pad0, pad1, pad2;
+    float wFront, wSide, wBack;
 } LrItem;
 
 typedef struct __attribute__((aligned(16))) {
     int a, b;
     float restLen, compLen, stiffness;
-    float pad0, pad1, pad2;
+    float vertWeight, pad1, pad2;
 } LinkItem;
 
 typedef struct __attribute__((aligned(16))) {
     int a, b, c, d;
     float wA, wB, wC, wD;
     float bendStiff, restCurv;
-    float pad0, pad1;
+    float hingeVertWeight, pad1;
 } BendItem;
 
 typedef struct __attribute__((aligned(16))) {
     int startFrame, numFrames, isIdle, isTurn;
+    int warmupStart, warmupCount, pad0, pad1;
 } ClipDesc;
 
 typedef struct __attribute__((aligned(16))) {
@@ -488,12 +515,19 @@ typedef struct __attribute__((aligned(16))) {
 } TmFrame;
 
 typedef struct __attribute__((aligned(16))) {
-    float effDamping, gravityScale, stretchScale, bendScale, localRangeScale;
+    float effDamping, gravityScale, stretchScale, bendScale;
+    float localRangeScale;
     int subSteps, tmEnabled, tmTransEnabled;
     float tmMinSpeed, tmMaxSpeed, tmMinBlend, tmMaxBlend;
     int tmRotEnabled;
-    float tmRotMinSpeed, tmRotMaxSpeed, tmRotMinBlend, tmRotMaxBlend;
-    float pad0, pad1, pad2;
+    float tmRotMinSpeed, tmRotMaxSpeed, tmRotMinBlend;
+    float tmRotMaxBlend, vertStiffScale, ringStiffScale, tetherStiffScale;
+    float compLenScale, bendVertScale, bendHorizScale, restCurvScale;
+    float lrDepthSlope, lrFrontScale, lrSideScale, lrBackScale;
+    float lrMinNDeltaM, lrMaxNDeltaM, lrStiffScale, particleRadiusDeltaM;
+    float frictionScale;
+    int hasV37Lr;
+    float pad0, pad1;
 } CandParams;
 
 typedef struct __attribute__((aligned(16))) {
@@ -503,21 +537,41 @@ typedef struct __attribute__((aligned(16))) {
 
 typedef struct __attribute__((aligned(16))) {
     int a, b;
-    float invRestLen, pad;
+    float invRestLen, isHorizontal;
 } VisEdge;
 
 typedef struct __attribute__((aligned(16))) {
-    float restBulgeMeanMm, restBulgeMaxMm, pad0, pad1;
+    int lower, upper;
+    float restDy, pad;
+} VertEdge;
+
+typedef struct __attribute__((aligned(16))) {
+    int a, b, c, d;
+    float restAngleDeg, flipSign, pad0, pad1;
+} SimDihedralEdge;
+
+typedef struct __attribute__((aligned(16))) {
+    int a, b, c, zone;
+} SimZoneTri;
+
+typedef struct __attribute__((aligned(16))) {
+    float restBulgeMeanMm, restBulgeMaxMm, restIndentMeanMm, restIndentMaxMm;
 } RestStats;
 
 typedef struct __attribute__((aligned(16))) {
     int nanOrExplodeFrames, groundPenFrames, lrLockCount, runFrames;
     int motionFrames, idleFrames, isTurn, hasTail;
     int motionStepFrames, idleStepFrames, groundExcessFrames, tailCrossCnt;
-    int tailSideTotal, visFoldCnt, visEdgeTotal, padI0;
+    int tailSideTotal, visFoldCnt, visEdgeTotal, visExtStretchCnt;
+    int hemInvCnt, hemInvTotal, simCreaseCnt, simDihedralTotal;
+    int simCreasePeakEdges, simZoneBunchFrames, simZoneEvalFrames, popFrames;
+    int ringTearCnt, ringEdgeTotal, limbExpCnt, limbExpTotal;
+    int popPeakFrame, ringPeakFrame, dynAreaPeakFrame, limbPeakFrame;
     float maxPelvisDistM, motionLagSumMm, motionOffsetRefSumMm, motionRelVelSumMps;
     float jitterMaxMm, idleJitterSumMm, idleJitterMaxMm, groundPenMaxMm;
-    float groundExcessMaxMm, hemLiftMaxMm, endRmsMm, padF0;
+    float groundExcessMaxMm, hemLiftMaxMm, endRmsMm, hemInvMaxMm;
+    float simZoneMinRatio, popMaxMm, ringStretchMax, dynAreaMaxRatio;
+    float dynZoneMaxRatio, limbExpMaxMm, padF0, padF1;
 } ClipStats;
 
 typedef struct __attribute__((aligned(16))) {
@@ -713,25 +767,30 @@ inline void st4(__local float* p, int i, int cap, float4 v) {
     p[i] = v.x; p[cap + i] = v.y; p[2 * cap + i] = v.z; p[3 * cap + i] = v.w;
 }
 
-// Single-constraint inline solvers on on-chip __local memory
-inline void solve_cmp_one(LinkItem lk, float cst, int doScaleStr, float strScale,
+// Single-constraint inline solvers on on-chip __local memory (v3.7 anisotropic + compLen + restCurv)
+inline void solve_cmp_one(LinkItem lk, float cst, int doScaleStr, int doAnisoLink,
+                          float strScale, float vertScale, float ringScale,
+                          int doCompScale, float compLenScale,
                           __global const ParticleStatic* pStatic, __local float* lPos, int numP) {
     float3 pA = ld3(lPos, lk.a, numP);
     float3 pB = ld3(lPos, lk.b, numP);
     float3 d = pB - pA;
     float l = v3_len(d);
     if (l < 1e-7f) return;
-    float tl = l > lk.restLen ? lk.restLen : (l < lk.compLen ? lk.compLen : l);
+    float compLen = doCompScale != 0 ? clamp(lk.compLen * compLenScale, 0.0f, 0.995f * lk.restLen) : lk.compLen;
+    float tl = l > lk.restLen ? lk.restLen : (l < compLen ? compLen : l);
     if (tl == l) return;
     float imA = pStatic[lk.a].invMass;
     float imB = pStatic[lk.b].invMass;
-    float stiff = doScaleStr != 0 ? scale_link_stiff(lk.stiffness, imA + imB, cst, strScale) : lk.stiffness;
+    float effScale = doAnisoLink != 0 ? (strScale * (ringScale + (vertScale - ringScale) * lk.vertWeight)) : strScale;
+    float stiff = doScaleStr != 0 ? scale_link_stiff(lk.stiffness, imA + imB, cst, effScale) : lk.stiffness;
     float3 dp = (d / l) * ((l - tl) * stiff * cst);
     if (imA > 0.0f) st3(lPos, lk.a, numP, pA + dp * imA);
     if (imB > 0.0f) st3(lPos, lk.b, numP, pB - dp * imB);
 }
 
-inline void solve_std_one(LinkItem lk, float cst, int doScaleStr, float strScale,
+inline void solve_std_one(LinkItem lk, float cst, int doScaleStr, int doAnisoLink,
+                          float strScale, float vertScale, float ringScale,
                           __global const ParticleStatic* pStatic, __local float* lPos, int numP) {
     float3 pA = ld3(lPos, lk.a, numP);
     float3 pB = ld3(lPos, lk.b, numP);
@@ -740,14 +799,16 @@ inline void solve_std_one(LinkItem lk, float cst, int doScaleStr, float strScale
     if (l < 1e-7f) return;
     float imA = pStatic[lk.a].invMass;
     float imB = pStatic[lk.b].invMass;
-    float stiff = doScaleStr != 0 ? scale_link_stiff(lk.stiffness, imA + imB, cst, strScale) : lk.stiffness;
+    float effScale = doAnisoLink != 0 ? (strScale * (ringScale + (vertScale - ringScale) * lk.vertWeight)) : strScale;
+    float stiff = doScaleStr != 0 ? scale_link_stiff(lk.stiffness, imA + imB, cst, effScale) : lk.stiffness;
     float3 dp = (d / l) * ((l - lk.restLen) * stiff * cst);
     if (imA > 0.0f) st3(lPos, lk.a, numP, pA + dp * imA);
     if (imB > 0.0f) st3(lPos, lk.b, numP, pB - dp * imB);
 }
 
 inline void solve_bnd_one(BendItem lk, float cst, int useRest, int doClamp, float maxHSq,
-                          int doScaleBnd, float bndScale,
+                          int doScaleBnd, int doAnisoBnd, float bndScale, float bendVertScale, float bendHorizScale,
+                          int doRestScale, float restCurvScale,
                           __global const ParticleStatic* pStatic, __local float* lPos, int numP) {
     float imA = pStatic[lk.a].invMass;
     float imB = pStatic[lk.b].invMass;
@@ -756,7 +817,8 @@ inline void solve_bnd_one(BendItem lk, float cst, int useRest, int doClamp, floa
     float rawBs = lk.bendStiff;
     if (doScaleBnd != 0) {
         float denom = ((lk.wA*lk.wA*imA + lk.wB*lk.wB*imB) + lk.wC*lk.wC*imC) + lk.wD*lk.wD*imD;
-        rawBs = scale_bend_stiff(rawBs, denom, cst, bndScale);
+        float effB = doAnisoBnd != 0 ? (bndScale * (bendHorizScale + (bendVertScale - bendHorizScale) * lk.hingeVertWeight)) : bndScale;
+        rawBs = scale_bend_stiff(rawBs, denom, cst, effB);
     }
     float bs = rawBs * cst;
     float3 pA = ld3(lPos, lk.a, numP);
@@ -779,7 +841,7 @@ inline void solve_bnd_one(BendItem lk, float cst, int useRest, int doClamp, floa
             float roLen = v3_len(restOff);
             if (roLen > 1e-7f) restOff /= roLen;
             float curRC = (lenNC * lenND) / baseSq;
-            float initRC = lk.restCurv;
+            float initRC = doRestScale != 0 ? (lk.restCurv * clamp(restCurvScale, 0.0f, 1.50f)) : lk.restCurv;
             if (doClamp != 0) {
                 float rcProd = initRC * curRC;
                 if (rcProd * rcProd > maxHSq) bs = 0.0f;
@@ -793,7 +855,7 @@ inline void solve_bnd_one(BendItem lk, float cst, int useRest, int doClamp, floa
     if (imD > 0.0f) st3(lPos, lk.d, numP, pD + r * (bs * lk.wD * imD));
 }
 
-inline void solve_str_one(LinkItem lk, float cst, int doScaleStr, float strScale,
+inline void solve_str_one(LinkItem lk, float cst, int doScaleStr, float effTetherScale,
                           __global const ParticleStatic* pStatic, __local float* lPos, int numP) {
     if (pStatic[lk.b].invMass <= 0.0f) return;
     float3 pA = ld3(lPos, lk.a, numP);
@@ -803,7 +865,7 @@ inline void solve_str_one(LinkItem lk, float cst, int doScaleStr, float strScale
     if (l < 1e-7f) return;
     float err = lk.restLen - l;
     if (err < 0.0f) {
-        float stiff = doScaleStr != 0 ? scale_stretch_stiff(lk.stiffness, cst, strScale) : lk.stiffness;
+        float stiff = doScaleStr != 0 ? scale_stretch_stiff(lk.stiffness, cst, effTetherScale) : lk.stiffness;
         st3(lPos, lk.b, numP, pB + (d / l) * (err * stiff * cst));
     }
 }
@@ -814,6 +876,7 @@ void step_cloth_frame_wg(
     int adaptStiff, int useLandCol, float3 baseGrav,
     CandParams cp,
     __global const ParticleStatic* pStatic,
+    __global const float* particleDepth,
     __global const int* fixedIdx,
     __global const int* colType,
     __global const int* colEnabled,
@@ -844,7 +907,9 @@ void step_cloth_frame_wg(
     __local float* lColRadA,
     __local float* lColRadB,
     __local float* lTmShared,
-    int* outLrLockThread
+    int* outLrLockThread,
+    int recordColHits,
+    __local uint* lColHits
 ) {
     const float dt = 1.0f / 60.0f;
     const int refBase = frameIdx * numP;
@@ -969,9 +1034,18 @@ void step_cloth_frame_wg(
     float3 gDt2 = (baseGrav * cp.gravityScale) * (timeSubStep * timeSubStep);
     int preserveVel = (adaptStiff != 0 && subSteps != 1) ? 1 : 0;
     float cstNonLr = (adaptStiff != 0 && subSteps > 1) ? pow((float)subSteps, -1.725f) : 1.0f;
-    int doScaleLr = fabs(cp.localRangeScale - 1.0f) > 1e-6f ? 1 : 0;
-    int doScaleStr = fabs(cp.stretchScale - 1.0f) > 1e-6f ? 1 : 0;
-    int doScaleBnd = fabs(cp.bendScale - 1.0f) > 1e-6f ? 1 : 0;
+    int doScaleLr = (cp.hasV37Lr != 0 || fabs(cp.localRangeScale - 1.0f) > 1e-6f) ? 1 : 0;
+    int doLrStiff = fabs(cp.lrStiffScale - 1.0f) > 1e-6f ? 1 : 0;
+    int doAnisoLink = (fabs(cp.vertStiffScale - 1.0f) > 1e-6f || fabs(cp.ringStiffScale - 1.0f) > 1e-6f) ? 1 : 0;
+    int doScaleLink = (doAnisoLink != 0 || fabs(cp.stretchScale - 1.0f) > 1e-6f) ? 1 : 0;
+    int doCompScale = fabs(cp.compLenScale - 1.0f) > 1e-6f ? 1 : 0;
+    float effTetherScale = cp.stretchScale * cp.tetherStiffScale;
+    int doScaleTether = fabs(effTetherScale - 1.0f) > 1e-6f ? 1 : 0;
+    int doAnisoBnd = (fabs(cp.bendVertScale - 1.0f) > 1e-6f || fabs(cp.bendHorizScale - 1.0f) > 1e-6f) ? 1 : 0;
+    int doScaleBnd = (doAnisoBnd != 0 || fabs(cp.bendScale - 1.0f) > 1e-6f) ? 1 : 0;
+    int doRestScale = fabs(cp.restCurvScale - 1.0f) > 1e-6f ? 1 : 0;
+    int doRadDelta = fabs(cp.particleRadiusDeltaM) > 1e-7f ? 1 : 0;
+    int doFricScale = fabs(cp.frictionScale - 1.0f) > 1e-6f ? 1 : 0;
 
     // 5. Substep loop
     for (int sub = 0; sub < subSteps; sub++) {
@@ -1034,8 +1108,8 @@ void step_cloth_frame_wg(
                         float3 prevI = ld3(lPrev, i, numP);
                         float3 refNI = frameRefN[refBase + i].xyz;
                         uint mask = ps.colMask;
-                        float pr = ps.radius;
-                        float fric = clamp(ps.friction, 0.0f, 1.0f);
+                        float pr = doRadDelta != 0 ? fmax(0.005f, ps.radius + cp.particleRadiusDeltaM) : ps.radius;
+                        float fric = doFricScale != 0 ? clamp(ps.friction * cp.frictionScale, 0.0f, 1.0f) : clamp(ps.friction, 0.0f, 1.0f);
 
                         for (int pass = 0; pass < nPasses; pass++) {
                             int anyHit = 0;
@@ -1142,6 +1216,7 @@ void step_cloth_frame_wg(
                                 }
 
                                 if (hit != 0) {
+                                    if (recordColHits != 0) atomic_inc(&lColHits[ci]);
                                     float pen = v3_len(newP - posI);
                                     if (pen > 1e-5f) {
                                         anyHit = 1;
@@ -1178,7 +1253,8 @@ void step_cloth_frame_wg(
 
                 if (es.type == 1) {
                     // LocalRange: always parallel per conflict-free color bucket (normally 1 bucket!)
-                    float lrStiff = es.param0 * cst;
+                    float baseLrStiff = doLrStiff != 0 ? clamp(es.param0 * cp.lrStiffScale, 0.05f, 1.0f) : es.param0;
+                    float lrStiff = baseLrStiff * cst;
                     int doNorm = (es.flags & 1);
                     int isCyl = (es.flags & 2);
                     for (int cb = 0; cb < es.colorCount; cb++) {
@@ -1189,9 +1265,26 @@ void step_cloth_frame_wg(
                             int ri = lc.refIdx;
                             float maxD = lc.maxDist, minN = lc.minNorm, maxN = lc.maxNorm;
                             if (doScaleLr != 0) {
-                                maxD = scale_lr_val(maxD, cp.localRangeScale);
-                                minN = scale_lr_val(minN, cp.localRangeScale);
-                                maxN = scale_lr_val(maxN, cp.localRangeScale);
+                                if (cp.hasV37Lr != 0) {
+                                    float depth = particleDepth[pi];
+                                    float depthMul = clamp(1.0f + cp.lrDepthSlope * (depth - 0.5f), 0.55f, 1.55f);
+                                    float secScale = (lc.wFront * cp.lrFrontScale + lc.wSide * cp.lrSideScale) + lc.wBack * cp.lrBackScale;
+                                    maxD = scale_lr_val(maxD, cp.localRangeScale * depthMul * secScale);
+                                    if (fabs(lc.maxDist) > 1e-4f) {
+                                        int changedN = 0;
+                                        if (fabs(cp.lrMinNDeltaM) > 1e-7f && fabs(minN) < 1e10f) { minN += cp.lrMinNDeltaM; changedN = 1; }
+                                        if (fabs(cp.lrMaxNDeltaM) > 1e-7f && fabs(maxN) < 1e10f) { maxN += cp.lrMaxNDeltaM; changedN = 1; }
+                                        if (changedN != 0 && fabs(minN) < 1e10f && fabs(maxN) < 1e10f && minN > maxN - 0.002f) {
+                                            float mid = 0.5f * (minN + maxN);
+                                            minN = mid - 0.001f;
+                                            maxN = mid + 0.001f;
+                                        }
+                                    }
+                                } else {
+                                    maxD = scale_lr_val(maxD, cp.localRangeScale);
+                                    minN = scale_lr_val(minN, cp.localRangeScale);
+                                    maxN = scale_lr_val(maxN, cp.localRangeScale);
+                                }
                             }
                             float3 rP = frameRefP[refBase + ri].xyz;
                             float3 rN = frameRefN[refBase + ri].xyz;
@@ -1244,17 +1337,17 @@ void step_cloth_frame_wg(
                         ColorRange cr = colorRanges[es.colorStart + cb];
                         if (es.type == 2) {
                             for (int k = cr.start + lid; k < cr.start + cr.count; k += wgSize)
-                                solve_cmp_one(cmpItems[k], cst, doScaleStr, cp.stretchScale, pStatic, lPos, numP);
+                                solve_cmp_one(cmpItems[k], cst, doScaleLink, doAnisoLink, cp.stretchScale, cp.vertStiffScale, cp.ringStiffScale, doCompScale, cp.compLenScale, pStatic, lPos, numP);
                         } else if (es.type == 3) {
                             for (int k = cr.start + lid; k < cr.start + cr.count; k += wgSize)
-                                solve_std_one(stdItems[k], cst, doScaleStr, cp.stretchScale, pStatic, lPos, numP);
+                                solve_std_one(stdItems[k], cst, doScaleLink, doAnisoLink, cp.stretchScale, cp.vertStiffScale, cp.ringStiffScale, pStatic, lPos, numP);
                         } else if (es.type == 4) {
                             int useRest = (es.flags & 1), doClamp = (es.flags & 2);
                             for (int k = cr.start + lid; k < cr.start + cr.count; k += wgSize)
-                                solve_bnd_one(bndItems[k], cst, useRest, doClamp, es.param0, doScaleBnd, cp.bendScale, pStatic, lPos, numP);
+                                solve_bnd_one(bndItems[k], cst, useRest, doClamp, es.param0, doScaleBnd, doAnisoBnd, cp.bendScale, cp.bendVertScale, cp.bendHorizScale, doRestScale, cp.restCurvScale, pStatic, lPos, numP);
                         } else if (es.type == 5) {
                             for (int k = cr.start + lid; k < cr.start + cr.count; k += wgSize)
-                                solve_str_one(strItems[k], cst, doScaleStr, cp.stretchScale, pStatic, lPos, numP);
+                                solve_str_one(strItems[k], cst, doScaleTether, effTetherScale, pStatic, lPos, numP);
                         }
                         barrier(CLK_LOCAL_MEM_FENCE);
                     }
@@ -1264,17 +1357,17 @@ void step_cloth_frame_wg(
                         int endOff = es.offset + es.count;
                         if (es.type == 2) {
                             for (int k = es.offset; k < endOff; k++)
-                                solve_cmp_one(cmpItems[k], cst, doScaleStr, cp.stretchScale, pStatic, lPos, numP);
+                                solve_cmp_one(cmpItems[k], cst, doScaleLink, doAnisoLink, cp.stretchScale, cp.vertStiffScale, cp.ringStiffScale, doCompScale, cp.compLenScale, pStatic, lPos, numP);
                         } else if (es.type == 3) {
                             for (int k = es.offset; k < endOff; k++)
-                                solve_std_one(stdItems[k], cst, doScaleStr, cp.stretchScale, pStatic, lPos, numP);
+                                solve_std_one(stdItems[k], cst, doScaleLink, doAnisoLink, cp.stretchScale, cp.vertStiffScale, cp.ringStiffScale, pStatic, lPos, numP);
                         } else if (es.type == 4) {
                             int useRest = (es.flags & 1), doClamp = (es.flags & 2);
                             for (int k = es.offset; k < endOff; k++)
-                                solve_bnd_one(bndItems[k], cst, useRest, doClamp, es.param0, doScaleBnd, cp.bendScale, pStatic, lPos, numP);
+                                solve_bnd_one(bndItems[k], cst, useRest, doClamp, es.param0, doScaleBnd, doAnisoBnd, cp.bendScale, cp.bendVertScale, cp.bendHorizScale, doRestScale, cp.restCurvScale, pStatic, lPos, numP);
                         } else if (es.type == 5) {
                             for (int k = es.offset; k < endOff; k++)
-                                solve_str_one(strItems[k], cst, doScaleStr, cp.stretchScale, pStatic, lPos, numP);
+                                solve_str_one(strItems[k], cst, doScaleTether, effTetherScale, pStatic, lPos, numP);
                         }
                     }
                     barrier(CLK_LOCAL_MEM_FENCE);
@@ -1304,7 +1397,13 @@ __kernel void cloth_batch_solve_wg(
     /* 45..48 */ __global const int* particleSideSign, __global const VisEdge* visualEdges, __global const float* frameRefFloorY, __global const int* frameToEvalIdx,
     /* 49..52 */ __global const CandParams* candParams, __global const CandColGeom* candColGeom, __global float4* kinScratch, __global RestStats* outRestStats,
     /* 53..56 */ __global ClipStats* outClipStats, __global float* outRestBulgeDyn, __global float4* outDumpRest, __global float4* outDumpFrames,
-    /* 57..59 */ __global uint* outClipHists, __global float4* outEvalSimPos, __local float* lmem
+    /* 57..59 */ __global uint* outClipHists, __global float4* outEvalSimPos, __local float* lmem,
+    /* 60..66 */ int nVertEdges, int nSimDihedral, int nSimZoneTris,
+    __global const VertEdge* vertEdges, __global const SimDihedralEdge* simDihedralEdges,
+    __global const SimZoneTri* simZoneTris, __global const float* simZoneRestArea,
+    /* 67..70 */ __global const float* particleDepth, int nLimbProbes,
+    __global const float4* frameProbePos, __global const float4* frameProbeAxis,
+    /* 71..72 */ __global uint* outClipColHits, __global uint* outClipColLimbBlame
 ) {
     int wgId = (int)get_group_id(0);
     int lid = (int)get_local_id(0);
@@ -1336,7 +1435,12 @@ __kernel void cloth_batch_solve_wg(
     __local float* lColRadB = ptr;    ptr += colCap;
     __local float* lTmShared = ptr;   ptr += 20; // [0..16]=TM, [17..19]=pad
     __local float* lRed = ptr;        ptr += wgSize;
-    __local uint* lHist = (__local uint*)ptr; // [192]: [0..63]=jitter(1mm), [64..127]=visStretch(0.80+0.01), [128..191]=hemLift(5mm)
+    // [616]: [0..63]=jitter(1mm), [64..127]=visStretch(0.80+0.04), [128..191]=hemLift(25mm),
+    // [192..223]=minZoneArea(0.04), [224..287]=dynArea(0.80+0.04), [288..351]=dynZoneMax(0.80+0.04),
+    // [352..415]=ringStretch(0.80+0.10), [416..615]=limbExpMm(1.0mm, 200 bins) [Antigravity]
+    __local uint* lHist = (__local uint*)ptr; ptr += 616;
+    __local uint* lColHits = (__local uint*)ptr; ptr += colCap;
+    __local uint* lColLimbBlame = (__local uint*)ptr;
 
     CandParams cp = candParams[cid];
     float3 baseGrav = (float3)(gravX, gravY, gravZ);
@@ -1372,12 +1476,12 @@ __kernel void cloth_batch_solve_wg(
                 lid, wgSize, restFrameIdx, 1, useColorParallel,
                 numP, numFixed, fixCap, nCol, colCap, nExec, numSolveIters,
                 adaptStiff, useLandCol, baseGrav, cp,
-                pStatic, fixedIdx, colType, colEnabled, execSteps, colorRanges,
+                pStatic, particleDepth, fixedIdx, colType, colEnabled, execSteps, colorRanges,
                 lrItems, cmpItems, stdItems, bndItems, strItems,
                 frameRefP, frameRefN, frameColGoalPos, frameColGoalRot, frameTm,
                 lPos, lPrev, lOldFix, lColPrevPos, lColPrevRot, lColLinVel, lColAngVel,
                 lColSubPos, lColCapA, lColCapB, lColLocA, lColLocB, lColRadA, lColRadB, lTmShared,
-                &dummyLr
+                &dummyLr, 0, lColHits
             );
         }
 
@@ -1390,13 +1494,18 @@ __kernel void cloth_batch_solve_wg(
         }
 
         float localBSum = 0.0f, localBMax = 0.0f;
+        float localInSum = 0.0f, localInMax = 0.0f;
         long rbOff = (long)cid * (long)(nDyn > 0 ? nDyn : 1);
         for (int k = lid; k < nDyn; k += wgSize) {
             int pi = dynIdx[k];
             float3 p = ld3(lPos, pi, numP);
-            float outMm = fmax(0.0f, v3_dot(p - authoredRestPos[pi].xyz, authoredRestNorm[pi].xyz)) * 1000.0f;
+            float signedMm = v3_dot(p - authoredRestPos[pi].xyz, authoredRestNorm[pi].xyz) * 1000.0f;
+            float outMm = fmax(0.0f, signedMm);
+            float inMm = fmax(0.0f, -signedMm);
             localBSum += outMm;
             if (outMm > localBMax) localBMax = outMm;
+            localInSum += inMm;
+            if (inMm > localInMax) localInMax = inMm;
             outRestBulgeDyn[rbOff + k] = outMm;
         }
         lRed[lid] = localBSum;
@@ -1414,49 +1523,83 @@ __kernel void cloth_batch_solve_wg(
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         float restBulgeMaxMm = lRed[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        lRed[lid] = localInSum;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int off = wgSize >> 1; off > 0; off >>= 1) {
+            if (lid < off) lRed[lid] += lRed[lid + off];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float restIndentMeanMm = (nDyn > 0) ? (lRed[0] / (float)nDyn) : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        lRed[lid] = localInMax;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int off = wgSize >> 1; off > 0; off >>= 1) {
+            if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]);
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float restIndentMaxMm = lRed[0];
         if (lid == 0) {
             RestStats rs;
             rs.restBulgeMeanMm = restBulgeMeanMm;
             rs.restBulgeMaxMm = restBulgeMaxMm;
-            rs.pad0 = 0.0f;
-            rs.pad1 = 0.0f;
+            rs.restIndentMeanMm = restIndentMeanMm;
+            rs.restIndentMaxMm = restIndentMaxMm;
             outRestStats[cid] = rs;
         }
         return;
     }
 
-    // --- Task Type B (cIdx >= 0): Single clip 30-step settle + 60Hz simulation ---
+    // --- Task Type B (cIdx >= 0): Single clip 30-step settle (or smooth stand->pose warmup) + 60Hz simulation ---
     ClipDesc cl = clips[cIdx];
     int f0 = cl.startFrame;
     int r0Base = f0 * numP;
-    int c0Base = f0 * colCap;
+    int wInit = (cl.warmupCount > 0 && cl.warmupStart >= 0) ? cl.warmupStart : f0;
+    int wInitR = wInit * numP;
+    int wInitC = wInit * colCap;
 
     for (int i = lid; i < numP; i += wgSize) {
-        float3 rp = frameRefP[r0Base + i].xyz;
+        float3 rp = frameRefP[wInitR + i].xyz;
         st3(lPos, i, numP, rp);
         st3(lPrev, i, numP, rp);
     }
     for (int ci = lid; ci < nCol; ci += wgSize) {
-        st3(lColPrevPos, ci, colCap, frameColGoalPos[c0Base + ci].xyz);
-        st4(lColPrevRot, ci, colCap, frameColGoalRot[c0Base + ci]);
+        st3(lColPrevPos, ci, colCap, frameColGoalPos[wInitC + ci].xyz);
+        st4(lColPrevRot, ci, colCap, frameColGoalRot[wInitC + ci]);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (int s = 0; s < 30; s++) {
-        step_cloth_frame_wg(
-            lid, wgSize, f0, 1, useColorParallel,
-            numP, numFixed, fixCap, nCol, colCap, nExec, numSolveIters,
-            adaptStiff, useLandCol, baseGrav, cp,
-            pStatic, fixedIdx, colType, colEnabled, execSteps, colorRanges,
-            lrItems, cmpItems, stdItems, bndItems, strItems,
-            frameRefP, frameRefN, frameColGoalPos, frameColGoalRot, frameTm,
-            lPos, lPrev, lOldFix, lColPrevPos, lColPrevRot, lColLinVel, lColAngVel,
-            lColSubPos, lColCapA, lColCapB, lColLocA, lColLocB, lColRadA, lColRadB, lTmShared,
-            &dummyLr
-        );
+    if (cl.warmupCount > 0 && cl.warmupStart >= 0) {
+        for (int s = 0; s < cl.warmupCount; s++) {
+            step_cloth_frame_wg(
+                lid, wgSize, cl.warmupStart + s, 0, useColorParallel,
+                numP, numFixed, fixCap, nCol, colCap, nExec, numSolveIters,
+                adaptStiff, useLandCol, baseGrav, cp,
+                pStatic, particleDepth, fixedIdx, colType, colEnabled, execSteps, colorRanges,
+                lrItems, cmpItems, stdItems, bndItems, strItems,
+                frameRefP, frameRefN, frameColGoalPos, frameColGoalRot, frameTm,
+                lPos, lPrev, lOldFix, lColPrevPos, lColPrevRot, lColLinVel, lColAngVel,
+                lColSubPos, lColCapA, lColCapB, lColLocA, lColLocB, lColRadA, lColRadB, lTmShared,
+                &dummyLr, 0, lColHits
+            );
+        }
+    } else {
+        for (int s = 0; s < 30; s++) {
+            step_cloth_frame_wg(
+                lid, wgSize, f0, 1, useColorParallel,
+                numP, numFixed, fixCap, nCol, colCap, nExec, numSolveIters,
+                adaptStiff, useLandCol, baseGrav, cp,
+                pStatic, particleDepth, fixedIdx, colType, colEnabled, execSteps, colorRanges,
+                lrItems, cmpItems, stdItems, bndItems, strItems,
+                frameRefP, frameRefN, frameColGoalPos, frameColGoalRot, frameTm,
+                lPos, lPrev, lOldFix, lColPrevPos, lColPrevRot, lColLinVel, lColAngVel,
+                lColSubPos, lColCapA, lColCapB, lColLocA, lColLocB, lColRadA, lColRadB, lTmShared,
+                &dummyLr, 0, lColHits
+            );
+        }
     }
 
-    long kinBase = ((long)cid * (long)nClips + (long)cIdx) * 3L * (long)numP;
+    long kinBase = ((long)cid * (long)nClips + (long)slot) * 3L * (long)numP;
     __global float4* gU0 = kinScratch + kinBase;
     __global float4* gUPrev = kinScratch + kinBase + (long)numP;
     __global float4* gUPrev2 = kinScratch + kinBase + 2L * (long)numP;
@@ -1471,8 +1614,9 @@ __kernel void cloth_batch_solve_wg(
     }
     barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
 
-    // Clear per-clip lightweight histograms in on-chip __local memory (192 uints = 768 B)
-    for (int hi = lid; hi < 192; hi += wgSize) lHist[hi] = 0u;
+    // Clear per-clip lightweight histograms + collider blame counters in on-chip __local memory
+    for (int hi = lid; hi < 616; hi += wgSize) lHist[hi] = 0u;
+    for (int ci = lid; ci < colCap; ci += wgSize) { lColHits[ci] = 0u; lColLimbBlame[ci] = 0u; }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // Thread-local accumulators for this (cid, cIdx)
@@ -1480,7 +1624,20 @@ __kernel void cloth_batch_solve_wg(
     float tMaxPelvis = 0.0f, tJitterMax = 0.0f, tIdleJitMax = 0.0f;
     int tLrLock = 0;
     int tTailCrossCnt = 0, tTailSideTotal = 0;
-    int tVisFoldCnt = 0, tVisEdgeTotal = 0;
+    int tVisFoldCnt = 0, tVisExtStretchCnt = 0, tVisEdgeTotal = 0;
+    int tHemInvCnt = 0, tHemInvTotal = 0;
+    float tHemInvMaxMm = 0.0f;
+    int tSimCreaseCnt = 0, tSimDihedralTotal = 0;
+    int gSimCreasePeak = 0, gSimZoneBunchFrames = 0, gSimZoneEvalFrames = 0;
+    float gSimZoneMinRatio = 1.0f;
+    int gPopFrames = 0;
+    int gPopPeakFrame = -1, gDynAreaPeakFrame = -1;
+    int tRingPeakFrame = -1, tLimbPeakFrame = -1;
+    float gPopMaxMm = 0.0f, gDynAreaMaxRatio = 1.0f, gDynZoneMaxRatio = 1.0f;
+    int tRingTearCnt = 0, tRingEdgeTotal = 0;
+    float tRingStretchMax = 1.0f;
+    int tLimbExpCnt = 0, tLimbExpTotal = 0;
+    float tLimbExpMaxMm = 0.0f;
     int gNanFrames = 0, gGroundPenFrames = 0, gGroundExFrames = 0;
     float gGroundPenMax = 0.0f, gGroundExMax = 0.0f, gHemLiftMax = 0.0f;
     int gMotionFrames = 0, gIdleFrames = 0, gRunFrames = 0;
@@ -1496,12 +1653,12 @@ __kernel void cloth_batch_solve_wg(
             lid, wgSize, gf, 0, useColorParallel,
             numP, numFixed, fixCap, nCol, colCap, nExec, numSolveIters,
             adaptStiff, useLandCol, baseGrav, cp,
-            pStatic, fixedIdx, colType, colEnabled, execSteps, colorRanges,
+            pStatic, particleDepth, fixedIdx, colType, colEnabled, execSteps, colorRanges,
             lrItems, cmpItems, stdItems, bndItems, strItems,
             frameRefP, frameRefN, frameColGoalPos, frameColGoalRot, frameTm,
             lPos, lPrev, lOldFix, lColPrevPos, lColPrevRot, lColLinVel, lColAngVel,
             lColSubPos, lColCapA, lColCapB, lColLocA, lColLocB, lColRadA, lColRadB, lTmShared,
-            &tLrLock
+            &tLrLock, (cl.isIdle == 0) ? 1 : 0, lColHits
         );
 
         if (dumpMode != 0) {
@@ -1530,6 +1687,7 @@ __kernel void cloth_batch_solve_wg(
         int rfBase = gf * numP;
         int localExp = 0;
         float localMinY = 1e9f;
+        float localMaxStepMm = 0.0f;
 
         for (int k = lid; k < nDyn; k += wgSize) {
             int pi = dynIdx[k];
@@ -1553,6 +1711,7 @@ __kernel void cloth_batch_solve_wg(
             }
             if (f >= 1) {
                 float stepMm = v3_len(u - uPrev) * 1000.0f;
+                if (stepMm > localMaxStepMm) localMaxStepMm = stepMm;
                 if (cl.isIdle != 0) {
                     tIdleJitSum += stepMm;
                     if (stepMm > tIdleJitMax) tIdleJitMax = stepMm;
@@ -1627,7 +1786,20 @@ __kernel void cloth_batch_solve_wg(
             gGroundExFrames++;
             if (exMm > gGroundExMax) gGroundExMax = exMm;
         }
-        // Recipe-agnostic visual edge length ratio (matches ClothQaBatchEval: fold on even frames, P95 hist on f%4==0)
+        // v3.7: Pop / transient teleport frame capture (> 80mm per-frame step on non-idle frames)
+        if (cl.isIdle == 0 && f >= 1) {
+            lRed[lid] = localMaxStepMm;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (int off = wgSize >> 1; off > 0; off >>= 1) {
+                if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]);
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            float fMaxStep = lRed[0];
+            if (fMaxStep > gPopMaxMm) { gPopMaxMm = fMaxStep; gPopPeakFrame = f; }
+            if (fMaxStep > 80.0f) gPopFrames++;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        // Recipe-agnostic visual edge length ratio + v3.7 ring_stretch/tear
         if (nVisEdges > 0 && (f & 1) == 0) {
             int sampleHist = ((f & 3) == 0) ? 1 : 0;
             for (int ei = lid; ei < nVisEdges; ei += wgSize) {
@@ -1635,9 +1807,180 @@ __kernel void cloth_batch_solve_wg(
                 float ratio = v3_len(ld3(lPos, eg.a, numP) - ld3(lPos, eg.b, numP)) * eg.invRestLen;
                 tVisEdgeTotal++;
                 if (ratio < 0.65f) tVisFoldCnt++;
+                if (ratio > 1.60f) tVisExtStretchCnt++;
                 if (sampleHist != 0) {
                     int vBin = clamp((int)floor((ratio - 0.80f) * 25.0f), 0, 63);
                     atomic_inc(&lHist[64 + vBin]);
+                }
+                if (cl.isIdle == 0 && eg.isHorizontal > 0.5f) {
+                    tRingEdgeTotal++;
+                    if (ratio > tRingStretchMax) { tRingStretchMax = ratio; tRingPeakFrame = f; }
+                    if (ratio > 2.20f) tRingTearCnt++;
+                    int rBin = clamp((int)floor((ratio - 0.80f) * 10.0f), 0, 63);
+                    atomic_inc(&lHist[352 + rBin]);
+                }
+            }
+        }
+        // v3.7: Universal local-axis limb_exposure check (30Hz non-idle frames, exact CPU parity)
+        if (cl.isIdle == 0 && (f & 1) == 0 && nLimbProbes > 0) {
+            float3 axis = frameProbeAxis[gf].xyz;
+            int pBase = gf * nLimbProbes;
+            for (int prIdx = lid; prIdx < nLimbProbes; prIdx += wgSize) {
+                float3 p = frameProbePos[pBase + prIdx].xyz;
+                float dx = p.x - axis.x;
+                float dz = p.z - axis.z;
+                float rProbe = sqrt(dx * dx + dz * dz);
+                float expMm = 0.0f;
+                if (rProbe >= 0.015f) {
+                    float invRP = 1.0f / rProbe;
+                    float ux = dx * invRP;
+                    float uz = dz * invRP;
+                    float rClothMax = 0.0f;
+                    int found = 0;
+                    for (int k = 0; k < nDyn; k++) {
+                        int pi = dynIdx[k];
+                        float3 q = m34_xform_pt(ld3(lPos, pi, numP), invR);
+                        if (fabs(q.y - p.y) > 0.14f) continue;
+                        float cdx = q.x - axis.x;
+                        float cdz = q.z - axis.z;
+                        float rC = sqrt(cdx * cdx + cdz * cdz);
+                        if (rC > 1e-4f && ((cdx * ux + cdz * uz) / rC) >= 0.88f) {
+                            found = 1;
+                            if (rC > rClothMax) rClothMax = rC;
+                        }
+                    }
+                    if (found != 0) {
+                        float diffM = rProbe - rClothMax;
+                        if (diffM > 0.015f) expMm = diffM * 1000.0f;
+                    } else if (p.y >= frameMinY - 0.02f) {
+                        expMm = fmin(150.0f, rProbe * 1000.0f);
+                    }
+                }
+                tLimbExpTotal++;
+                if (expMm > 0.0f) {
+                    tLimbExpCnt++;
+                    if (nCol > 0) {
+                        int nearCi = -1;
+                        float bestSd = 1e9f;
+                        for (int ci = 0; ci < nCol; ci++) {
+                            if (colEnabled[ci] == 0 || colType[ci] < 0) continue;
+                            float3 ca = m34_xform_pt(ld3(lColCapA, ci, colCap), invR);
+                            float3 cb = m34_xform_pt(ld3(lColCapB, ci, colCap), invR);
+                            float3 ab = cb - ca;
+                            float l2 = v3_dot(ab, ab);
+                            float t = l2 > 1e-8f ? clamp(v3_dot(p - ca, ab) / l2, 0.0f, 1.0f) : 0.0f;
+                            float3 clPt = ca + ab * t;
+                            float r = lColRadA[ci] + (lColRadB[ci] - lColRadA[ci]) * t;
+                            float sd = v3_len(p - clPt) - r;
+                            if (sd < bestSd) { bestSd = sd; nearCi = ci; }
+                        }
+                        if (nearCi >= 0 && isfinite(expMm)) {
+                            uint addQ = (uint)(fmin(expMm, 1.0e5f) * 100.0f + 0.5f);
+                            if (addQ > 0u) atomic_add(&lColLimbBlame[nearCi], addQ);
+                        }
+                    }
+                }
+                if (expMm > tLimbExpMaxMm) { tLimbExpMaxMm = expMm; tLimbPeakFrame = f; }
+                int eBin = clamp((int)floor(expMm), 0, 199);
+                atomic_inc(&lHist[416 + eBin]);
+            }
+        }
+        // v3.6: Hem inversion monitor (even motion frames, zero extra local memory)
+        if (cl.isIdle == 0 && nVertEdges > 0 && (f & 1) == 0) {
+            for (int vi = lid; vi < nVertEdges; vi += wgSize) {
+                VertEdge ve = vertEdges[vi];
+                float yLo = m34_xform_pt(ld3(lPos, ve.lower, numP), invR).y;
+                float yUp = m34_xform_pt(ld3(lPos, ve.upper, numP), invR).y;
+                float invMm = (yLo - yUp) * 1000.0f;
+                tHemInvTotal++;
+                if (invMm > 5.0f) tHemInvCnt++;
+                if (invMm > tHemInvMaxMm) tHemInvMaxMm = invMm;
+            }
+        }
+        // v3.6: Sim-mesh dihedral hard crease + spatial zone area retention (f%4==0 motion frames)
+        if (cl.isIdle == 0 && (f & 3) == 0) {
+            if (nSimDihedral > 0) {
+                int localCr = 0;
+                for (int di = lid; di < nSimDihedral; di += wgSize) {
+                    SimDihedralEdge de = simDihedralEdges[di];
+                    float3 pA = ld3(lPos, de.a, numP), pB = ld3(lPos, de.b, numP);
+                    float3 pC = ld3(lPos, de.c, numP), pD = ld3(lPos, de.d, numP);
+                    float3 n1 = cross(pB - pA, pC - pA);
+                    float3 n2 = cross(pA - pB, pD - pB);
+                    float l1 = v3_len(n1), l2 = v3_len(n2);
+                    if (l1 < 1e-7f || l2 < 1e-7f) continue;
+                    float dotv = clamp((v3_dot(n1, n2) / (l1 * l2)) * de.flipSign, -1.0f, 1.0f);
+                    float deg = acos(dotv) * 57.2957795f;
+                    float delta = fabs(deg - de.restAngleDeg);
+                    tSimDihedralTotal++;
+                    if ((deg > 110.0f && delta > 45.0f) || (deg > 135.0f && delta > 25.0f)) {
+                        tSimCreaseCnt++;
+                        localCr++;
+                    }
+                }
+                lRed[lid] = (float)localCr;
+                barrier(CLK_LOCAL_MEM_FENCE);
+                for (int off = wgSize >> 1; off > 0; off >>= 1) {
+                    if (lid < off) lRed[lid] += lRed[lid + off];
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+                int fCreases = (int)(lRed[0] + 0.5f);
+                if (fCreases > gSimCreasePeak) gSimCreasePeak = fCreases;
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            if (nSimZoneTris > 0) {
+                float za0 = 0.0f, za1 = 0.0f, za2 = 0.0f, za3 = 0.0f;
+                for (int ti = lid; ti < nSimZoneTris; ti += wgSize) {
+                    SimZoneTri zt = simZoneTris[ti];
+                    float3 pA = ld3(lPos, zt.a, numP), pB = ld3(lPos, zt.b, numP), pC = ld3(lPos, zt.c, numP);
+                    float area = 0.5f * v3_len(cross(pB - pA, pC - pA));
+                    if (zt.zone == 0) za0 += area;
+                    else if (zt.zone == 1) za1 += area;
+                    else if (zt.zone == 2) za2 += area;
+                    else za3 += area;
+                }
+                float rMin = 10.0f;
+                float rMax = 0.0f;
+                float sumCurA = 0.0f, sumRestA = 0.0f;
+                float zLoc[4] = { za0, za1, za2, za3 };
+                for (int z = 0; z < 4; z++) {
+                    float ra = simZoneRestArea[z];
+                    if (ra <= 1e-6f) continue;
+                    lRed[lid] = zLoc[z];
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    for (int off = wgSize >> 1; off > 0; off >>= 1) {
+                        if (lid < off) lRed[lid] += lRed[lid + off];
+                        barrier(CLK_LOCAL_MEM_FENCE);
+                    }
+                    float zArea = lRed[0];
+                    sumCurA += zArea;
+                    sumRestA += ra;
+                    float zr = zArea / ra;
+                    if (zr < rMin) rMin = zr;
+                    if (zr > rMax) rMax = zr;
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+                if (rMin < 9.0f) {
+                    gSimZoneEvalFrames++;
+                    if (rMin < 0.72f) gSimZoneBunchFrames++;
+                    if (rMin < gSimZoneMinRatio) gSimZoneMinRatio = rMin;
+                    if (lid == 0) {
+                        int zBin = clamp((int)floor(rMin * 25.0f), 0, 31);
+                        lHist[192 + zBin]++;
+                    }
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+                if (sumRestA > 1e-6f) {
+                    float totR = sumCurA / sumRestA;
+                    if (totR > gDynAreaMaxRatio) { gDynAreaMaxRatio = totR; gDynAreaPeakFrame = f; }
+                    if (rMax > gDynZoneMaxRatio) gDynZoneMaxRatio = rMax;
+                    if (lid == 0) {
+                        int daBin = clamp((int)floor((totR - 0.80f) * 25.0f), 0, 63);
+                        int dzBin = clamp((int)floor((rMax - 0.80f) * 25.0f), 0, 63);
+                        lHist[224 + daBin]++;
+                        lHist[288 + dzBin]++;
+                    }
+                    barrier(CLK_LOCAL_MEM_FENCE);
                 }
             }
         }
@@ -1664,11 +2007,16 @@ __kernel void cloth_batch_solve_wg(
         }
     }
 
-    // Flush per-clip histograms to global memory
+    // Flush per-clip histograms & collider blame counters to global memory
     barrier(CLK_LOCAL_MEM_FENCE);
-    long histBase = ((long)cid * (long)nClips + (long)cIdx) * 192L;
-    for (int hi = lid; hi < 192; hi += wgSize) {
+    long histBase = ((long)cid * (long)nClips + (long)slot) * 616L;
+    for (int hi = lid; hi < 616; hi += wgSize) {
         outClipHists[histBase + hi] = lHist[hi];
+    }
+    long colBlameBase = ((long)cid * (long)nClips + (long)slot) * (long)colCap;
+    for (int ci = lid; ci < colCap; ci += wgSize) {
+        outClipColHits[colBlameBase + ci] = lColHits[ci];
+        outClipColLimbBlame[colBlameBase + ci] = lColLimbBlame[ci];
     }
 
     // Reduce per-clip stats into outClipStats[cid * nClips + cIdx]
@@ -1729,7 +2077,65 @@ __kernel void cloth_batch_solve_wg(
 
     lRed[lid] = (float)tVisEdgeTotal; barrier(CLK_LOCAL_MEM_FENCE);
     for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
-    rVisTotal = lRed[0];
+    rVisTotal = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    float rVisExtStr, rHemInvCnt, rHemInvTot, rHemInvMax, rSimCrCnt, rSimDehTot;
+    lRed[lid] = (float)tVisExtStretchCnt; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rVisExtStr = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (float)tHemInvCnt; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rHemInvCnt = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (float)tHemInvTotal; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rHemInvTot = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = tHemInvMaxMm; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    rHemInvMax = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (float)tSimCreaseCnt; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rSimCrCnt = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (float)tSimDihedralTotal; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rSimDehTot = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    float rRingTear, rRingTot, rRingMax, rLimbCnt, rLimbTot, rLimbMax;
+    lRed[lid] = (float)tRingTearCnt; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rRingTear = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (float)tRingEdgeTotal; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rRingTot = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = tRingStretchMax; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    rRingMax = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (tRingPeakFrame >= 0 && fabs(tRingStretchMax - rRingMax) <= 1e-6f) ? (float)tRingPeakFrame : -1.0f; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    int gRingPeakFrame = (int)(lRed[0] + (lRed[0] >= 0.0f ? 0.5f : -0.5f)); barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (float)tLimbExpCnt; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rLimbCnt = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (float)tLimbExpTotal; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    rLimbTot = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = tLimbExpMaxMm; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    rLimbMax = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = (tLimbPeakFrame >= 0 && fabs(tLimbExpMaxMm - rLimbMax) <= 1e-5f) ? (float)tLimbPeakFrame : -1.0f; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    int gLimbPeakFrame = (int)(lRed[0] + (lRed[0] >= 0.0f ? 0.5f : -0.5f));
 
     if (lid == 0) {
         ClipStats cs;
@@ -1748,7 +2154,23 @@ __kernel void cloth_batch_solve_wg(
         cs.tailSideTotal = (int)(rTailSide + 0.5f);
         cs.visFoldCnt = (int)(rVisFold + 0.5f);
         cs.visEdgeTotal = (int)(rVisTotal + 0.5f);
-        cs.padI0 = 0;
+        cs.visExtStretchCnt = (int)(rVisExtStr + 0.5f);
+        cs.hemInvCnt = (int)(rHemInvCnt + 0.5f);
+        cs.hemInvTotal = (int)(rHemInvTot + 0.5f);
+        cs.simCreaseCnt = (int)(rSimCrCnt + 0.5f);
+        cs.simDihedralTotal = (int)(rSimDehTot + 0.5f);
+        cs.simCreasePeakEdges = gSimCreasePeak;
+        cs.simZoneBunchFrames = gSimZoneBunchFrames;
+        cs.simZoneEvalFrames = gSimZoneEvalFrames;
+        cs.popFrames = gPopFrames;
+        cs.ringTearCnt = (int)(rRingTear + 0.5f);
+        cs.ringEdgeTotal = (int)(rRingTot + 0.5f);
+        cs.limbExpCnt = (int)(rLimbCnt + 0.5f);
+        cs.limbExpTotal = (int)(rLimbTot + 0.5f);
+        cs.popPeakFrame = gPopPeakFrame;
+        cs.ringPeakFrame = gRingPeakFrame;
+        cs.dynAreaPeakFrame = gDynAreaPeakFrame;
+        cs.limbPeakFrame = gLimbPeakFrame;
         cs.maxPelvisDistM = rMaxPel;
         cs.motionLagSumMm = rLagSum;
         cs.motionOffsetRefSumMm = rOffSum;
@@ -1760,8 +2182,15 @@ __kernel void cloth_batch_solve_wg(
         cs.groundExcessMaxMm = gGroundExMax;
         cs.hemLiftMaxMm = gHemLiftMax;
         cs.endRmsMm = endRms;
-        cs.padF0 = 0.0f;
-        outClipStats[cid * nClips + cIdx] = cs;
+        cs.hemInvMaxMm = rHemInvMax;
+        cs.simZoneMinRatio = gSimZoneMinRatio;
+        cs.popMaxMm = gPopMaxMm;
+        cs.ringStretchMax = rRingMax;
+        cs.dynAreaMaxRatio = gDynAreaMaxRatio;
+        cs.dynZoneMaxRatio = gDynZoneMaxRatio;
+        cs.limbExpMaxMm = rLimbMax;
+        cs.padF0 = 0.0f; cs.padF1 = 0.0f;
+        outClipStats[cid * nClips + slot] = cs;
     }
 }
 ";
@@ -1772,6 +2201,7 @@ __kernel void cloth_batch_solve_wg(
 
     public const int DefaultMaxGpuParticles = 1300;
     public const ulong LocalMemSafetyReserveBytes = 512;
+    public const int HistBins = 616; // v3.8: 416 + 200 (1.0mm precision limbExpMm) [Antigravity]
 
     public sealed class GpuBenchOptions {
         public string PartsBndPath = "";
@@ -1805,9 +2235,13 @@ __kernel void cloth_batch_solve_wg(
         public int NumP, NumFixed, FixCap, NDyn, NHem, NCol, ColCap, NExec, NClips, TotalFrames, RestFrameIdx;
         public int NumSolveIters, AdaptStiff, UseLandCol;
         public int NVisEdges, NEvalFrames;
+        public int NVertEdges, NSimDihedral, NSimZoneTris, NLimbProbes;
+        public float ClothHeightSpanMm;
         public float GravX, GravY, GravZ;
 
         public GpuParticleStatic[] PStatic;
+        public float[] ParticleDepth;
+        public GpuFloat4[] FrameProbePos, FrameProbeAxis;
         public int[] FixedIdx, DynIdx, HemIdx, ColType, ColEnabled;
         public GpuExecStep[] ExecSteps;
         public GpuColorRange[] ColorRanges;
@@ -1822,6 +2256,10 @@ __kernel void cloth_batch_solve_wg(
         public int[] TaskClipMap; // [NClips + 1]: clip indices sorted by NumFrames desc, last = -1 (bind-pose rest)
         public int[] ParticleSideSign;
         public GpuVisEdge[] VisualEdges;
+        public ClothQaStructureAudit.VertEdge[] VertEdges;
+        public ClothQaStructureAudit.SimDihedralEdge[] SimDihedralEdges;
+        public ClothQaStructureAudit.SimZoneTri[] SimZoneTris;
+        public float[] SimZoneRestArea;
         public float[] FrameRefFloorY;
         public int[] FrameToEvalIdx;
         public List<ColorStats> ColoringInfo = new();
@@ -1831,6 +2269,8 @@ __kernel void cloth_batch_solve_wg(
         public IntPtr BufClips, BufFrameRefP, BufFrameRefN, BufFrameColGoalPos, BufFrameColGoalRot;
         public IntPtr BufFrameTm, BufFrameInvRoot, BufFramePelvisGround, BufAuthoredRestPos, BufAuthoredRestNorm;
         public IntPtr BufTaskClipMap, BufParticleSideSign, BufVisualEdges, BufFrameRefFloorY, BufFrameToEvalIdx;
+        public IntPtr BufVertEdges, BufSimDihedralEdges, BufSimZoneTris, BufSimZoneRestArea;
+        public IntPtr BufParticleDepth, BufFrameProbePos, BufFrameProbeAxis;
 
         public long UploadMs;
         public double UploadMB;
@@ -1839,6 +2279,9 @@ __kernel void cloth_batch_solve_wg(
             var sw = Stopwatch.StartNew();
             ulong ro = Cl.MEM_READ_ONLY;
             BufPStatic = Cl.CreateBufferFromArray(dev.Context, ro, PStatic);
+            BufParticleDepth = Cl.CreateBufferFromArray(dev.Context, ro, ParticleDepth);
+            BufFrameProbePos = Cl.CreateBufferFromArray(dev.Context, ro, FrameProbePos);
+            BufFrameProbeAxis = Cl.CreateBufferFromArray(dev.Context, ro, FrameProbeAxis);
             BufFixedIdx = Cl.CreateBufferFromArray(dev.Context, ro, FixedIdx);
             BufDynIdx = Cl.CreateBufferFromArray(dev.Context, ro, DynIdx);
             BufHemIdx = Cl.CreateBufferFromArray(dev.Context, ro, HemIdx);
@@ -1864,6 +2307,10 @@ __kernel void cloth_batch_solve_wg(
             BufTaskClipMap = Cl.CreateBufferFromArray(dev.Context, ro, TaskClipMap);
             BufParticleSideSign = Cl.CreateBufferFromArray(dev.Context, ro, ParticleSideSign);
             BufVisualEdges = Cl.CreateBufferFromArray(dev.Context, ro, VisualEdges);
+            BufVertEdges = Cl.CreateBufferFromArray(dev.Context, ro, VertEdges);
+            BufSimDihedralEdges = Cl.CreateBufferFromArray(dev.Context, ro, SimDihedralEdges);
+            BufSimZoneTris = Cl.CreateBufferFromArray(dev.Context, ro, SimZoneTris);
+            BufSimZoneRestArea = Cl.CreateBufferFromArray(dev.Context, ro, SimZoneRestArea);
             BufFrameRefFloorY = Cl.CreateBufferFromArray(dev.Context, ro, FrameRefFloorY);
             BufFrameToEvalIdx = Cl.CreateBufferFromArray(dev.Context, ro, FrameToEvalIdx);
             sw.Stop();
@@ -1897,6 +2344,8 @@ __kernel void cloth_batch_solve_wg(
             Rel(ref BufFrameInvRoot); Rel(ref BufFramePelvisGround);
             Rel(ref BufAuthoredRestPos); Rel(ref BufAuthoredRestNorm);
             Rel(ref BufTaskClipMap); Rel(ref BufParticleSideSign); Rel(ref BufVisualEdges);
+            Rel(ref BufVertEdges); Rel(ref BufSimDihedralEdges); Rel(ref BufSimZoneTris); Rel(ref BufSimZoneRestArea);
+            Rel(ref BufParticleDepth); Rel(ref BufFrameProbePos); Rel(ref BufFrameProbeAxis);
             Rel(ref BufFrameRefFloorY); Rel(ref BufFrameToEvalIdx);
         }
     }
@@ -2048,6 +2497,23 @@ __kernel void cloth_batch_solve_wg(
             TmRotMaxSpeed = rMaxS,
             TmRotMinBlend = rMinB,
             TmRotMaxBlend = rMaxB,
+            VertStiffScale = probeRt.VertStiffScale,
+            RingStiffScale = probeRt.RingStiffScale,
+            TetherStiffScale = probeRt.TetherStiffScale,
+            CompLenScale = probeRt.CompLenScale,
+            BendVertScale = probeRt.BendVertScale,
+            BendHorizScale = probeRt.BendHorizScale,
+            RestCurvScale = probeRt.RestCurvScale,
+            LrDepthSlope = probeRt.LrDepthSlope,
+            LrFrontScale = probeRt.LrMaxdFrontScale,
+            LrSideScale = probeRt.LrMaxdSideScale,
+            LrBackScale = probeRt.LrMaxdBackScale,
+            LrMinNDeltaM = probeRt.LrMinNDeltaM,
+            LrMaxNDeltaM = probeRt.LrMaxNDeltaM,
+            LrStiffScale = probeRt.LrStiffScale,
+            ParticleRadiusDeltaM = probeRt.ParticleRadiusDeltaM,
+            FrictionScale = probeRt.FrictionScale,
+            HasV37Lr = probeRt.HasV37LrOverrides ? 1 : 0,
         };
     }
 
@@ -2080,12 +2546,12 @@ __kernel void cloth_batch_solve_wg(
         int c1 = nCol > 1 ? 1 : c0;
         int c2 = nCol > 2 ? Math.Min(nCol - 1, 4) : c0;
 
-        List<ClothQaRunner.ColliderPatch> MakePatches(float rDelta, float offZ) {
+        List<ClothQaRunner.ColliderPatch> MakePatches(float rDelta, float offZ, float lenA = 0f, float lenB = 0f) {
             if (c0 < 0) return null;
             var ps = new List<ClothQaRunner.ColliderPatch>();
-            ps.Add(new ClothQaRunner.ColliderPatch { Index = c0, RadiusDeltaM = rDelta, OffsetZ = offZ });
-            if (c1 != c0) ps.Add(new ClothQaRunner.ColliderPatch { Index = c1, RadiusSmallDeltaM = rDelta * 0.6f, RadiusBigDeltaM = rDelta * 1.1f, OffsetZ = offZ * 0.5f });
-            if (c2 != c0 && c2 != c1) ps.Add(new ClothQaRunner.ColliderPatch { Index = c2, RadiusDeltaM = -rDelta * 0.35f, OffsetX = offZ * 0.4f });
+            ps.Add(new ClothQaRunner.ColliderPatch { Index = c0, RadiusDeltaM = rDelta, OffsetZ = offZ, LenADeltaM = lenA, LenBDeltaM = lenB });
+            if (c1 != c0) ps.Add(new ClothQaRunner.ColliderPatch { Index = c1, RadiusSmallDeltaM = rDelta * 0.6f, RadiusBigDeltaM = rDelta * 1.1f, OffsetZ = offZ * 0.5f, LenADeltaM = lenA * 0.8f, LenBDeltaM = lenB * 0.8f });
+            if (c2 != c0 && c2 != c1) ps.Add(new ClothQaRunner.ColliderPatch { Index = c2, RadiusDeltaM = -rDelta * 0.35f, OffsetX = offZ * 0.4f, LenBDeltaM = lenB * 0.5f });
             return ps;
         }
 
@@ -2097,10 +2563,25 @@ __kernel void cloth_batch_solve_wg(
             new() { Id = "tm_trans_graded", Overrides = new ClothQaRunner.ClothOverrides { TmEnable = true, TmMinSpeed = 1.5f, TmMaxSpeed = 5.5f, TmMinBlend = 0.10f, TmMaxBlend = 0.85f, TmRotEnable = false } },
             new() { Id = "tm_trans_plus_rot", Overrides = new ClothQaRunner.ClothOverrides { TmEnable = true, TmMinSpeed = 1.5f, TmMaxSpeed = 5.5f, TmMinBlend = 0.0f, TmMaxBlend = 0.65f, TmRotEnable = true, TmRotMinSpeed = 240f, TmRotMaxSpeed = 720f, TmRotMinBlend = 0.0f, TmRotMaxBlend = 0.55f } },
             new() { Id = "tm_rot_only", Overrides = new ClothQaRunner.ClothOverrides { TmEnable = true, TmMinBlend = 0.0f, TmMaxBlend = 0.0f, TmRotEnable = true, TmRotMinSpeed = 180f, TmRotMaxSpeed = 720f, TmRotMinBlend = 0.0f, TmRotMaxBlend = 0.70f } },
-            new() { Id = "col_inflate_shift", Overrides = new ClothQaRunner.ClothOverrides { ColliderPatches = MakePatches(0.025f, 0.020f) } },
-            new() { Id = "col_shrink_back", Overrides = new ClothQaRunner.ClothOverrides { ColliderPatches = MakePatches(-0.015f, -0.018f) } },
+            new() { Id = "col_inflate_shift", Overrides = new ClothQaRunner.ClothOverrides { ColliderPatches = MakePatches(0.025f, 0.020f, 0.015f, 0.022f) } },
+            new() { Id = "col_shrink_back", Overrides = new ClothQaRunner.ClothOverrides { ColliderPatches = MakePatches(-0.015f, -0.018f, -0.010f, 0.012f) } },
             new() { Id = "substeps_1_combo", Overrides = new ClothQaRunner.ClothOverrides { SubSteps = 1, Damping = 0.96f, StretchScale = 0.85f, BendScale = 0.70f, LocalRangeScale = 1.25f } },
             new() { Id = "substeps_3_combo", Overrides = new ClothQaRunner.ClothOverrides { SubSteps = 3, Damping = 0.93f, GravityScale = 1.25f, StretchScale = 1.25f, BendScale = 1.40f, LocalRangeScale = 0.85f, TmEnable = true, TmRotEnable = true, TmRotMaxBlend = 0.40f } },
+            // v3.7 full orthogonal knob parity seeds [Antigravity]
+            new() { Id = "v37_aniso_stiff_bend", Overrides = new ClothQaRunner.ClothOverrides { Damping = 0.985f, VertStiffScale = 1.45f, RingStiffScale = 0.72f, TetherStiffScale = 1.60f, CompLenScale = 0.82f, BendVertScale = 0.65f, BendHorizScale = 1.75f, RestCurvScale = 0.55f } },
+            new() { Id = "v37_lr_depth_sector", Overrides = new ClothQaRunner.ClothOverrides { Damping = 0.988f, LocalRangeScale = 1.10f, LrDepthSlope = -0.28f, LrMaxdFrontScale = 1.32f, LrMaxdSideScale = 0.88f, LrMaxdBackScale = 0.78f, LrMinNDeltaMm = -18.0f, LrMaxNDeltaMm = 22.0f, LrStiffScale = 0.65f } },
+            new() { Id = "v37_rad_fric_ext", Overrides = new ClothQaRunner.ClothOverrides { Damping = 0.990f, ParticleRadiusDeltaMm = 3.5f, FrictionScale = 1.45f, ColliderPatches = MakePatches(0.012f, 0.008f, 0.020f, 0.028f) } },
+            new() { Id = "v37_full_kitchen_sink", Overrides = new ClothQaRunner.ClothOverrides {
+                Damping = 0.986f, GravityScale = 1.08f,
+                TmEnable = true, TmMinSpeed = 1.5f, TmMaxSpeed = 5.5f, TmMinBlend = 0.20f, TmMaxBlend = 0.55f,
+                TmRotEnable = true, TmRotMinSpeed = 240f, TmRotMaxSpeed = 720f, TmRotMinBlend = 0.0f, TmRotMaxBlend = 0.30f,
+                VertStiffScale = 1.35f, RingStiffScale = 0.82f, TetherStiffScale = 1.30f, CompLenScale = 0.88f,
+                BendVertScale = 0.80f, BendHorizScale = 1.55f, RestCurvScale = 1.20f,
+                LrDepthSlope = 0.22f, LrMaxdFrontScale = 1.20f, LrMaxdSideScale = 0.92f, LrMaxdBackScale = 0.85f,
+                LrMinNDeltaMm = 12.0f, LrMaxNDeltaMm = -10.0f, LrStiffScale = 0.75f,
+                ParticleRadiusDeltaMm = -2.5f, FrictionScale = 0.70f,
+                ColliderPatches = MakePatches(0.010f, -0.006f, 0.014f, 0.020f),
+            } },
         };
 
         var rng = new Random(20261229);
@@ -2137,7 +2618,8 @@ __kernel void cloth_batch_solve_wg(
 
     internal static GpuHostPack BuildGpuPack(
         ClothQaRunner.ClothSimRuntime probeRt, Matrix4x4[] dstRefW, List<ClothQaRunner.DecodedClip> clips,
-        int pelvisIdx, float[] bodyMinY = null, float[] targetRefMinY = null, int[] frameToEvalIdx = null, int nEvalFrames = 0)
+        int pelvisIdx, float[] bodyMinY = null, float[] targetRefMinY = null, int[] frameToEvalIdx = null, int nEvalFrames = 0,
+        ClothQaBatchEval.CoveredBodyProbePack limbProbes = null)
     {
         var sim = probeRt.Sim;
         int numP = probeRt.NumP;
@@ -2145,6 +2627,8 @@ __kernel void cloth_batch_solve_wg(
         int colCap = Math.Max(1, nCol);
         int numFixed = probeRt.FixedParticles.Length;
         int fixCap = Math.Max(1, numFixed);
+        probeRt.SetRefSkeleton(dstRefW);
+        var geomBasis = probeRt.GetGeomBasis(pelvisIdx);
 
         var pStatic = new GpuParticleStatic[numP];
         var dynList = new List<int>(numP);
@@ -2183,7 +2667,10 @@ __kernel void cloth_batch_solve_wg(
                 var pa = new Vector3(restPos[lo].X, restPos[lo].Y, restPos[lo].Z);
                 var pb = new Vector3(restPos[hi].X, restPos[hi].Y, restPos[hi].Z);
                 float len = Vector3.Distance(pa, pb);
-                if (len > 1e-4f) visualEdgesList.Add(new GpuVisEdge { A = lo, B = hi, InvRestLen = 1f / len });
+                if (len > 1e-4f) {
+                    float isHoriz = (MathF.Abs(pb.Y - pa.Y) / len) < 0.45f ? 1.0f : 0.0f;
+                    visualEdgesList.Add(new GpuVisEdge { A = lo, B = hi, InvRestLen = 1f / len, IsHorizontal = isHoriz });
+                }
             }
             for (int t = 0; t + 2 < simT.Count; t += 3) {
                 AddVisEdge(simT[t], simT[t + 1]);
@@ -2239,45 +2726,60 @@ __kernel void cloth_batch_solve_wg(
         var perSetStr = new Dictionary<int, List<GpuLinkItem>>();
         var perSetLr = new Dictionary<int, List<GpuLrItem>>();
 
+        var restPos0 = sim.m_simClothPoses[0].m_positions;
         for (int csIdx = 0; csIdx < sim.m_staticConstraintSets.Count; csIdx++) {
             var cs = sim.m_staticConstraintSets[csIdx];
             if (cs is hclLocalRangeConstraintSet lrCs) {
                 var items = new List<GpuLrItem>(lrCs.m_localConstraints.Count);
                 foreach (var lc in lrCs.m_localConstraints) {
+                    int pi = lc.m_particleIndex;
                     items.Add(new GpuLrItem {
-                        ParticleIdx = lc.m_particleIndex,
+                        ParticleIdx = pi,
                         RefIdx = lc.m_referenceVertex,
                         MaxDist = lc.m_maximumDistance,
                         MinNorm = lc.m_minNormalDistance,
                         MaxNorm = lc.m_maxNormalDistance,
+                        WFront = geomBasis.WFront[pi],
+                        WSide = geomBasis.WSide[pi],
+                        WBack = geomBasis.WBack[pi],
                     });
                 }
                 perSetLr[csIdx] = items;
             } else if (cs is hclCompressibleLinkConstraintSet cmpCs) {
                 var items = new List<GpuLinkItem>(cmpCs.m_links.Count);
                 foreach (var lk in cmpCs.m_links) {
+                    var pa = new Vector3(restPos0[lk.m_particleA].X, restPos0[lk.m_particleA].Y, restPos0[lk.m_particleA].Z);
+                    var pb = new Vector3(restPos0[lk.m_particleB].X, restPos0[lk.m_particleB].Y, restPos0[lk.m_particleB].Z);
                     items.Add(new GpuLinkItem {
                         A = lk.m_particleA, B = lk.m_particleB,
                         RestLen = lk.m_restLength, CompLen = lk.m_compressionLength, Stiffness = lk.m_stiffness,
+                        VertWeight = ClothQaRunner.ComputeEdgeVertWeight(pa, pb),
                     });
                 }
                 perSetCmp[csIdx] = items;
             } else if (cs is hclStandardLinkConstraintSet stdCs) {
                 var items = new List<GpuLinkItem>(stdCs.m_links.Count);
                 foreach (var lk in stdCs.m_links) {
+                    var pa = new Vector3(restPos0[lk.m_particleA].X, restPos0[lk.m_particleA].Y, restPos0[lk.m_particleA].Z);
+                    var pb = new Vector3(restPos0[lk.m_particleB].X, restPos0[lk.m_particleB].Y, restPos0[lk.m_particleB].Z);
                     items.Add(new GpuLinkItem {
                         A = lk.m_particleA, B = lk.m_particleB,
                         RestLen = lk.m_restLength, CompLen = lk.m_restLength, Stiffness = lk.m_stiffness,
+                        VertWeight = ClothQaRunner.ComputeEdgeVertWeight(pa, pb),
                     });
                 }
                 perSetStd[csIdx] = items;
             } else if (cs is hclBendStiffnessConstraintSet bndCs) {
                 var items = new List<GpuBendItem>(bndCs.m_links.Count);
                 foreach (var lk in bndCs.m_links) {
+                    // Invariant #3: C->D crease hinge axis
+                    var pc = new Vector3(restPos0[lk.m_particleC].X, restPos0[lk.m_particleC].Y, restPos0[lk.m_particleC].Z);
+                    var pd = new Vector3(restPos0[lk.m_particleD].X, restPos0[lk.m_particleD].Y, restPos0[lk.m_particleD].Z);
                     items.Add(new GpuBendItem {
                         A = lk.m_particleA, B = lk.m_particleB, C = lk.m_particleC, D = lk.m_particleD,
                         WA = lk.m_weightA, WB = lk.m_weightB, WC = lk.m_weightC, WD = lk.m_weightD,
                         BendStiff = lk.m_bendStiffness, RestCurv = lk.m_restCurvature,
+                        HingeVertWeight = ClothQaRunner.ComputeEdgeVertWeight(pc, pd),
                     });
                 }
                 perSetBnd[csIdx] = items;
@@ -2376,10 +2878,11 @@ __kernel void cloth_batch_solve_wg(
             }
         }
 
-        // Precompute per-frame data for all clips + 1 bind-pose rest frame at index totalFrames
+        // Precompute per-frame data for all clips + 1 bind-pose rest frame + optional per-clip smooth warmup frames [Antigravity]
         int totalFrames = clips.Sum(c => c.NumFrames);
         int restFrameIdx = totalFrames;
-        int nFramesAll = totalFrames + 1;
+        int totalWarmupFrames = clips.Sum(c => (c.WarmupPoses != null ? c.WarmupPoses.Count : 0));
+        int nFramesAll = totalFrames + 1 + totalWarmupFrames;
 
         var clipDescs = new GpuClipDesc[clips.Count];
         var frameRefP = new GpuFloat4[nFramesAll * numP];
@@ -2437,13 +2940,26 @@ __kernel void cloth_batch_solve_wg(
         }
 
         int curF = 0;
+        int curWarmF = restFrameIdx + 1;
         for (int ci = 0; ci < clips.Count; ci++) {
             var dc = clips[ci];
+            int wStart = -1, wCnt = 0;
+            if (dc.WarmupPoses != null && dc.WarmupPoses.Count > 0) {
+                wStart = curWarmF;
+                wCnt = dc.WarmupPoses.Count;
+                var invR0 = Matrix4x4.CreateTranslation(-dc.RootOffsets[0]) * Matrix4x4.CreateRotationY(-dc.RootYaws[0]);
+                for (int s = 0; s < wCnt; s++) {
+                    FillFrame(curWarmF, dc.WarmupPoses[s], s > 0 ? dc.WarmupPoses[s - 1] : null, s > 0, invR0);
+                    curWarmF++;
+                }
+            }
             clipDescs[ci] = new GpuClipDesc {
                 StartFrame = curF,
                 NumFrames = dc.NumFrames,
                 IsIdle = IsIdleClipName(dc.Name) ? 1 : 0,
                 IsTurn = IsTurnClipName(dc.Name) ? 1 : 0,
+                WarmupStart = wStart,
+                WarmupCount = wCnt,
             };
             for (int f = 0; f < dc.NumFrames; f++) {
                 var invR = Matrix4x4.CreateTranslation(-dc.RootOffsets[f]) * Matrix4x4.CreateRotationY(-dc.RootYaws[f]);
@@ -2487,6 +3003,20 @@ __kernel void cloth_batch_solve_wg(
         pack.GravZ = sim.m_simulationInfo.m_gravity.Z;
 
         pack.PStatic = pStatic;
+        pack.ParticleDepth = geomBasis.Depth;
+        if (limbProbes != null && limbProbes.Enabled && limbProbes.ProbePosFlat.Length >= totalFrames * limbProbes.NumProbes) {
+            pack.NLimbProbes = limbProbes.NumProbes;
+            var pPos = new GpuFloat4[limbProbes.ProbePosFlat.Length];
+            for (int i = 0; i < pPos.Length; i++) pPos[i] = new GpuFloat4(limbProbes.ProbePosFlat[i], 0f);
+            var pAx = new GpuFloat4[limbProbes.ProbeRefAxis.Length];
+            for (int i = 0; i < pAx.Length; i++) pAx[i] = new GpuFloat4(limbProbes.ProbeRefAxis[i], 0f);
+            pack.FrameProbePos = pPos;
+            pack.FrameProbeAxis = pAx;
+        } else {
+            pack.NLimbProbes = 0;
+            pack.FrameProbePos = new GpuFloat4[1];
+            pack.FrameProbeAxis = new GpuFloat4[1];
+        }
         pack.FixedIdx = numFixed > 0 ? probeRt.FixedParticles : new int[1];
         pack.DynIdx = dynArr.Length > 0 ? dynArr : new int[1];
         pack.HemIdx = hemArr.Length > 0 ? hemArr : new int[1];
@@ -2511,6 +3041,17 @@ __kernel void cloth_batch_solve_wg(
         pack.AuthoredRestNorm = authoredRestNorm;
         pack.ParticleSideSign = particleSideSign;
         pack.VisualEdges = visualEdgesList.Count > 0 ? visualEdgesList.ToArray() : new GpuVisEdge[1];
+        var vertEdgesArr = ClothQaStructureAudit.BuildVerticalEdges(probeRt, dstRefW);
+        var simDehArr = ClothQaStructureAudit.BuildSimDihedralEdges(probeRt);
+        var simZones = ClothQaStructureAudit.BuildSimZoneTopology(probeRt);
+        pack.ClothHeightSpanMm = ClothQaStructureAudit.ComputeClothHeightSpanMm(probeRt, dstRefW);
+        pack.NVertEdges = vertEdgesArr.Length;
+        pack.NSimDihedral = simDehArr.Length;
+        pack.NSimZoneTris = simZones.ActiveZoneCount > 0 ? simZones.Tris.Length : 0;
+        pack.VertEdges = vertEdgesArr.Length > 0 ? vertEdgesArr : new ClothQaStructureAudit.VertEdge[1];
+        pack.SimDihedralEdges = simDehArr.Length > 0 ? simDehArr : new ClothQaStructureAudit.SimDihedralEdge[1];
+        pack.SimZoneTris = simZones.Tris.Length > 0 ? simZones.Tris : new ClothQaStructureAudit.SimZoneTri[1];
+        pack.SimZoneRestArea = simZones.ZoneRestArea;
         pack.FrameRefFloorY = frameRefFloorY;
         pack.FrameToEvalIdx = f2e;
         // Order tasks longest-clip-first so hardware scheduler eliminates tail stragglers and maximizes L2 cache reuse across candidates
@@ -2521,7 +3062,7 @@ __kernel void cloth_batch_solve_wg(
     }
 
     internal static ulong CalcLocalMemBytes(GpuHostPack p, int lws) {
-        int floats = 6 * p.NumP + 3 * p.FixCap + 30 * p.ColCap + 20 + lws + 192;
+        int floats = 6 * p.NumP + 3 * p.FixCap + 30 * p.ColCap + 20 + lws + HistBins + 2 * p.ColCap;
         return (ulong)floats * 4UL;
     }
 
@@ -2530,14 +3071,19 @@ __kernel void cloth_batch_solve_wg(
         out ulong dynLocalBytes, out string fallbackReason)
     {
         dynLocalBytes = CalcLocalMemBytes(p, lws);
-        ulong totalLocalBytes = dynLocalBytes + dev.KernelStaticLocalMemBytes + LocalMemSafetyReserveBytes;
+        ulong physTotalLocalBytes = dynLocalBytes + dev.KernelStaticLocalMemBytes + LocalMemSafetyReserveBytes;
+        ulong selfRadarLocalBytes = (ulong)(4097 + 256 + Math.Max(64, lws) + 16) * 4UL + LocalMemSafetyReserveBytes;
         int limitP = maxGpuParticles > 0 ? maxGpuParticles : DefaultMaxGpuParticles;
         if (p.NumP > limitP) {
             fallbackReason = $"Super-dense cloth ({p.NumP} particles > GPU guardrail limit {limitP}; needs {dynLocalBytes / 1024.0:F1} KB local mem)";
             return false;
         }
-        if (totalLocalBytes > dev.LocalMemBytes) {
+        if (physTotalLocalBytes > dev.LocalMemBytes) {
             fallbackReason = $"On-chip __local memory overflow ({dynLocalBytes} B dyn + {dev.KernelStaticLocalMemBytes} B static + {LocalMemSafetyReserveBytes} B reserve > device {dev.LocalMemBytes} B)";
+            return false;
+        }
+        if (selfRadarLocalBytes > dev.LocalMemBytes) {
+            fallbackReason = $"Track C self-radar __local memory overflow ({selfRadarLocalBytes} B > device {dev.LocalMemBytes} B)";
             return false;
         }
         fallbackReason = "";
@@ -2576,6 +3122,17 @@ __kernel void cloth_batch_solve_wg(
             IntPtr b = bufs[i];
             Cl.Check(Cl.clSetKernelArg(k, (uint)(21 + i), ptrSz, ref b), $"arg{21 + i}");
         }
+        v = p.NVertEdges; Cl.Check(Cl.clSetKernelArg(k, 60, 4, ref v), "arg60");
+        v = p.NSimDihedral; Cl.Check(Cl.clSetKernelArg(k, 61, 4, ref v), "arg61");
+        v = p.NSimZoneTris; Cl.Check(Cl.clSetKernelArg(k, 62, 4, ref v), "arg62");
+        IntPtr b63 = p.BufVertEdges; Cl.Check(Cl.clSetKernelArg(k, 63, ptrSz, ref b63), "arg63");
+        IntPtr b64 = p.BufSimDihedralEdges; Cl.Check(Cl.clSetKernelArg(k, 64, ptrSz, ref b64), "arg64");
+        IntPtr b65 = p.BufSimZoneTris; Cl.Check(Cl.clSetKernelArg(k, 65, ptrSz, ref b65), "arg65");
+        IntPtr b66 = p.BufSimZoneRestArea; Cl.Check(Cl.clSetKernelArg(k, 66, ptrSz, ref b66), "arg66");
+        IntPtr b67 = p.BufParticleDepth; Cl.Check(Cl.clSetKernelArg(k, 67, ptrSz, ref b67), "arg67");
+        v = p.NLimbProbes; Cl.Check(Cl.clSetKernelArg(k, 68, 4, ref v), "arg68");
+        IntPtr b69 = p.BufFrameProbePos; Cl.Check(Cl.clSetKernelArg(k, 69, ptrSz, ref b69), "arg69");
+        IntPtr b70 = p.BufFrameProbeAxis; Cl.Check(Cl.clSetKernelArg(k, 70, ptrSz, ref b70), "arg70");
     }
 
     internal static double EvalHistogramQuantile(uint[] hist, int offset, int bins, double minVal, double step, double q, double maxCap) {
@@ -2600,7 +3157,12 @@ __kernel void cloth_batch_solve_wg(
         var res = new GpuCandStats[nC];
         for (int cid = 0; cid < nC; cid++) {
             int nanF = 0, gPenF = 0, gExF = 0, lrLock = 0, runF = 0, motF = 0, idlF = 0, motStepF = 0, idlStepF = 0;
-            int visFold = 0, visTotal = 0;
+            int visFold = 0, visExtStr = 0, visTotal = 0;
+            int hemInvCnt = 0, hemInvTotal = 0, simCrCnt = 0, simDehTot = 0;
+            int simCrPeak = 0, simZoneBunchF = 0, simZoneEvalF = 0;
+            float hemInvMax = 0f, simZoneMin = 1f;
+            int popF = 0, ringTear = 0, ringTot = 0, limbCnt = 0, limbTot = 0;
+            float popMax = 0f, ringMax = 1f, dynAreaMax = 1f, dynZoneMax = 1f, limbMax = 0f;
             int hasIdle = 0;
             float maxPel = 0f, lagSum = 0f, offSum = 0f, velSum = 0f, jitMax = 0f;
             float idlSum = 0f, idlMax = 0f, gPenMax = 0f, gExMax = 0f, hemMax = 0f;
@@ -2621,7 +3183,27 @@ __kernel void cloth_batch_solve_wg(
                 motStepF += cs.MotionStepFrames;
                 idlStepF += cs.IdleStepFrames;
                 visFold += cs.VisFoldCnt;
+                visExtStr += cs.VisExtStretchCnt;
                 visTotal += cs.VisEdgeTotal;
+                hemInvCnt += cs.HemInvCnt;
+                hemInvTotal += cs.HemInvTotal;
+                simCrCnt += cs.SimCreaseCnt;
+                simDehTot += cs.SimDihedralTotal;
+                if (cs.SimCreasePeakEdges > simCrPeak) simCrPeak = cs.SimCreasePeakEdges;
+                simZoneBunchF += cs.SimZoneBunchFrames;
+                simZoneEvalF += cs.SimZoneEvalFrames;
+                if (cs.HemInvMaxMm > hemInvMax) hemInvMax = cs.HemInvMaxMm;
+                if (cs.SimZoneEvalFrames > 0 && cs.SimZoneMinRatio < simZoneMin) simZoneMin = cs.SimZoneMinRatio;
+                popF += cs.PopFrames;
+                if (cs.PopMaxMm > popMax) popMax = cs.PopMaxMm;
+                ringTear += cs.RingTearCnt;
+                ringTot += cs.RingEdgeTotal;
+                if (cs.RingStretchMax > ringMax) ringMax = cs.RingStretchMax;
+                if (cs.DynAreaMaxRatio > dynAreaMax) dynAreaMax = cs.DynAreaMaxRatio;
+                if (cs.DynZoneMaxRatio > dynZoneMax) dynZoneMax = cs.DynZoneMaxRatio;
+                limbCnt += cs.LimbExpCnt;
+                limbTot += cs.LimbExpTotal;
+                if (cs.LimbExpMaxMm > limbMax) limbMax = cs.LimbExpMaxMm;
                 if (cs.IdleFrames > 0) hasIdle = 1;
                 if (cs.MaxPelvisDistM > maxPel) maxPel = cs.MaxPelvisDistM;
                 lagSum += cs.MotionLagSumMm;
@@ -2656,11 +3238,27 @@ __kernel void cloth_batch_solve_wg(
                 LrLockCount = lrLock,
                 LrTotalCount = runF * nDyn,
                 VisFoldCnt = visFold,
+                VisExtStretchCnt = visExtStr,
                 VisEdgeTotal = visTotal,
+                HemInvCnt = hemInvCnt,
+                HemInvTotal = hemInvTotal,
+                SimCreaseCnt = simCrCnt,
+                SimDihedralTotal = simDehTot,
+                SimCreasePeakEdges = simCrPeak,
+                SimZoneBunchFrames = simZoneBunchF,
+                SimZoneEvalFrames = simZoneEvalF,
                 HasIdleClip = hasIdle,
+                PopFrames = popF,
+                MotionStepFrames = motStepF,
+                RingTearCnt = ringTear,
+                RingEdgeTotal = ringTot,
+                LimbExpCnt = limbCnt,
+                LimbExpTotal = limbTot,
                 MaxPelvisDistM = maxPel,
                 RestBulgeMeanMm = restStats[cid].RestBulgeMeanMm,
                 RestBulgeMaxMm = restStats[cid].RestBulgeMaxMm,
+                RestIndentMeanMm = restStats[cid].RestIndentMeanMm,
+                RestIndentMaxMm = restStats[cid].RestIndentMaxMm,
                 MotionLagMeanMm = mDen > 0.5f ? (lagSum / mDen) : 0f,
                 MotionOffsetRefMeanMm = mDen > 0.5f ? (offSum / mDen) : 0f,
                 MotionRelVelMeanMps = mStepDen > 0.5f ? (velSum / mStepDen) : 0f,
@@ -2673,9 +3271,30 @@ __kernel void cloth_batch_solve_wg(
                 TurnRecoveryErrMm = turnCnt > 0 ? (turnErrSum / turnCnt) : (allCnt > 0 ? (allErrSum / allCnt) : 0f),
                 TurnCrossMidlineRatio = turnCnt > 0 ? turnCrossMax : allCrossMax,
                 FoldCreaseRatio = visTotal > 0 ? ((float)visFold / visTotal) : 0f,
+                SimExtStretchRatio = visTotal > 0 ? ((float)visExtStr / visTotal) : 0f,
+                HemInvRatio = hemInvTotal > 0 ? ((float)hemInvCnt / hemInvTotal) : 0f,
+                HemInvMaxMm = hemInvMax,
+                SimCreaseRatio = simDehTot > 0 ? ((float)simCrCnt / simDehTot) : 0f,
+                SimZoneMinRatio = simZoneEvalF > 0 ? simZoneMin : 1f,
+                SimLocalBunchFrameRatio = simZoneEvalF > 0 ? ((float)simZoneBunchF / simZoneEvalF) : 0f,
+                PopMaxMm = popMax,
+                PopFrameRatio = motStepF > 0 ? ((float)popF / motStepF) : 0f,
+                RingStretchMax = ringMax,
+                RingTearRatio = ringTot > 0 ? ((float)ringTear / ringTot) : 0f,
+                DynAreaMaxRatio = dynAreaMax,
+                DynZoneMaxRatio = dynZoneMax,
+                LimbExpRatio = limbTot > 0 ? ((float)limbCnt / limbTot) : 0f,
+                LimbExpMaxMm = limbMax,
             };
         }
         return res;
+    }
+
+    internal sealed class GpuDispatchView {
+        public int NActiveClips;
+        public int NEvalFrames;
+        public IntPtr BufTaskClipMap;
+        public IntPtr BufFrameToEvalIdx;
     }
 
     internal sealed class GpuDispatchResult {
@@ -2683,6 +3302,9 @@ __kernel void cloth_batch_solve_wg(
         public GpuClipStats[] ClipStats;
         public uint[] ClipHists;
         public float[] RestBulgeDyn;
+        public long[] ColContactHits;     // [nC * colCap] summed over active clips [Antigravity]
+        public double[] ColLimbBlameMm;   // [nC * colCap] summed over active clips [Antigravity]
+        public GpuCandColGeom[] CandColGeom; // [nC * colCap] patched collider geom for Kernel 2b body blame [Antigravity]
         public GpuFloat4[] DumpRest;
         public GpuFloat4[] DumpFrames;
         public double PackMs, WriteMs, KernelMs, ReadMs, WallMs, HostCpuPct;
@@ -2692,11 +3314,16 @@ __kernel void cloth_batch_solve_wg(
     internal static GpuDispatchResult DispatchGpuBatch(
         OpenClDeviceContext dev, GpuHostPack pack, ClothQaRunner.ClothSimRuntime probeRt,
         int pelvisIdx, List<BenchCandidate> cands, int lws, bool dumpMode, bool useColorParallel,
-        int maxGpuParticles = DefaultMaxGpuParticles, IntPtr bEvalSimPosOut = default)
+        int maxGpuParticles = DefaultMaxGpuParticles, IntPtr bEvalSimPosOut = default, GpuDispatchView view = null)
     {
         int nC = cands.Count;
-        int nTasks = pack.NClips + 1;
-        bool writeEvalSim = bEvalSimPosOut != IntPtr.Zero && pack.NEvalFrames > 0;
+        int nActiveClips = view != null ? view.NActiveClips : pack.NClips;
+        int nActiveEval = view != null ? view.NEvalFrames : pack.NEvalFrames;
+        int nTasks = nActiveClips + 1;
+        bool writeEvalSim = bEvalSimPosOut != IntPtr.Zero && nActiveEval > 0;
+        if (Marshal.SizeOf<GpuCandParams>() != 144 || Marshal.SizeOf<GpuClipStats>() != 208) {
+            throw new InvalidOperationException($"Struct 16B alignment mismatch: CandParams={Marshal.SizeOf<GpuCandParams>()}B (expect 144), ClipStats={Marshal.SizeOf<GpuClipStats>()}B (expect 208)");
+        }
         if (!CheckGpuEligibility(dev, pack, lws, maxGpuParticles, out ulong lmemBytes, out string fbReason)) {
             throw new InvalidOperationException($"GPU guardrail triggered for {probeRt.Name}: {fbReason}");
         }
@@ -2715,19 +3342,22 @@ __kernel void cloth_batch_solve_wg(
         IntPtr bParams = IntPtr.Zero, bColGeom = IntPtr.Zero, bKin = IntPtr.Zero;
         IntPtr bRestStats = IntPtr.Zero, bClipStats = IntPtr.Zero, bBulge = IntPtr.Zero, bDumpR = IntPtr.Zero, bDumpF = IntPtr.Zero;
         IntPtr bClipHists = IntPtr.Zero, bEvalSimDummy = IntPtr.Zero;
+        IntPtr bClipColHits = IntPtr.Zero, bClipColLimbBlame = IntPtr.Zero;
         IntPtr ev = IntPtr.Zero;
 
         try {
             sw.Restart();
             bParams = Cl.CreateBufferFromArray(dev.Context, Cl.MEM_READ_ONLY, cParams);
             bColGeom = Cl.CreateBufferFromArray(dev.Context, Cl.MEM_READ_ONLY, cColGeom);
-            bKin = Cl.CreateEmptyBuffer(dev.Context, rw, (nuint)((long)nC * Math.Max(1, pack.NClips) * 3L * pack.NumP * 16L));
+            bKin = Cl.CreateEmptyBuffer(dev.Context, rw, (nuint)((long)nC * Math.Max(1, nActiveClips) * 3L * pack.NumP * 16L));
             bRestStats = Cl.CreateEmptyBuffer(dev.Context, wo, (nuint)((long)nC * Marshal.SizeOf<GpuRestStats>()));
-            bClipStats = Cl.CreateEmptyBuffer(dev.Context, wo, (nuint)((long)nC * Math.Max(1, pack.NClips) * Marshal.SizeOf<GpuClipStats>()));
+            bClipStats = Cl.CreateEmptyBuffer(dev.Context, wo, (nuint)((long)nC * Math.Max(1, nActiveClips) * Marshal.SizeOf<GpuClipStats>()));
             bBulge = Cl.CreateEmptyBuffer(dev.Context, wo, (nuint)((long)nC * Math.Max(1, pack.NDyn) * 4L));
             bDumpR = Cl.CreateEmptyBuffer(dev.Context, wo, dumpMode ? (nuint)((long)nC * pack.NumP * 16L) : 16);
             bDumpF = Cl.CreateEmptyBuffer(dev.Context, wo, dumpMode ? (nuint)((long)nC * pack.TotalFrames * pack.NumP * 16L) : 16);
-            bClipHists = Cl.CreateEmptyBuffer(dev.Context, wo, (nuint)((long)nC * Math.Max(1, pack.NClips) * 192L * 4L));
+            bClipHists = Cl.CreateEmptyBuffer(dev.Context, wo, (nuint)((long)nC * Math.Max(1, nActiveClips) * HistBins * 4L));
+            bClipColHits = Cl.CreateEmptyBuffer(dev.Context, wo, (nuint)((long)nC * Math.Max(1, nActiveClips) * pack.ColCap * 4L));
+            bClipColLimbBlame = Cl.CreateEmptyBuffer(dev.Context, wo, (nuint)((long)nC * Math.Max(1, nActiveClips) * pack.ColCap * 4L));
             IntPtr bEvalArg = bEvalSimPosOut;
             if (!writeEvalSim) {
                 bEvalSimDummy = Cl.CreateEmptyBuffer(dev.Context, wo, 16);
@@ -2744,6 +3374,12 @@ __kernel void cloth_batch_solve_wg(
             v = useColorParallel ? 1 : 0; Cl.Check(Cl.clSetKernelArg(k, 14, 4, ref v), "arg14");
             v = writeEvalSim ? 1 : 0; Cl.Check(Cl.clSetKernelArg(k, 20, 4, ref v), "arg20");
             BindStaticKernelArgs(k, pack);
+            if (view != null) {
+                v = nActiveClips; Cl.Check(Cl.clSetKernelArg(k, 7, 4, ref v), "arg7_view");
+                v = nActiveEval; Cl.Check(Cl.clSetKernelArg(k, 19, 4, ref v), "arg19_view");
+                IntPtr bTm = view.BufTaskClipMap; Cl.Check(Cl.clSetKernelArg(k, 44, ptrSz, ref bTm), "arg44_view");
+                IntPtr bF2e = view.BufFrameToEvalIdx; Cl.Check(Cl.clSetKernelArg(k, 48, ptrSz, ref bF2e), "arg48_view");
+            }
             Cl.Check(Cl.clSetKernelArg(k, 49, ptrSz, ref bParams), "arg49");
             Cl.Check(Cl.clSetKernelArg(k, 50, ptrSz, ref bColGeom), "arg50");
             Cl.Check(Cl.clSetKernelArg(k, 51, ptrSz, ref bKin), "arg51");
@@ -2755,6 +3391,8 @@ __kernel void cloth_batch_solve_wg(
             Cl.Check(Cl.clSetKernelArg(k, 57, ptrSz, ref bClipHists), "arg57");
             Cl.Check(Cl.clSetKernelArg(k, 58, ptrSz, ref bEvalArg), "arg58");
             Cl.Check(Cl.clSetKernelArgNull(k, 59, (nuint)lmemBytes, IntPtr.Zero), "arg59(lmem)");
+            Cl.Check(Cl.clSetKernelArg(k, 71, ptrSz, ref bClipColHits), "arg71");
+            Cl.Check(Cl.clSetKernelArg(k, 72, ptrSz, ref bClipColLimbBlame), "arg72");
 
             long totalWgs = (long)nC * nTasks;
             var gws = new[] { (nuint)(totalWgs * lws) };
@@ -2767,14 +3405,34 @@ __kernel void cloth_batch_solve_wg(
 
             sw.Restart();
             var restStats = new GpuRestStats[nC];
-            var clipStats = new GpuClipStats[nC * Math.Max(1, pack.NClips)];
+            var clipStats = new GpuClipStats[nC * Math.Max(1, nActiveClips)];
             var bulge = new float[nC * Math.Max(1, pack.NDyn)];
-            var clipHists = writeEvalSim ? new uint[nC * Math.Max(1, pack.NClips) * 192] : null;
+            var clipHists = writeEvalSim ? new uint[nC * Math.Max(1, nActiveClips) * HistBins] : null;
+            var clipColHits = writeEvalSim ? new uint[nC * Math.Max(1, nActiveClips) * pack.ColCap] : null;
+            var clipColLimb = writeEvalSim ? new uint[nC * Math.Max(1, nActiveClips) * pack.ColCap] : null;
             Cl.ReadArray(dev.Queue, bRestStats, restStats);
             Cl.ReadArray(dev.Queue, bClipStats, clipStats);
-            var stats = MergeCandStats(nC, pack.NClips, pack.NDyn, restStats, clipStats);
+            var stats = MergeCandStats(nC, nActiveClips, pack.NDyn, restStats, clipStats);
             if (dumpMode || writeEvalSim) Cl.ReadArray(dev.Queue, bBulge, bulge);
-            if (writeEvalSim) Cl.ReadArray(dev.Queue, bClipHists, clipHists);
+            if (writeEvalSim) {
+                Cl.ReadArray(dev.Queue, bClipHists, clipHists);
+                Cl.ReadArray(dev.Queue, bClipColHits, clipColHits);
+                Cl.ReadArray(dev.Queue, bClipColLimbBlame, clipColLimb);
+            }
+            var colHitsAgg = new long[nC * pack.ColCap];
+            var colLimbAgg = new double[nC * pack.ColCap];
+            if (writeEvalSim && pack.NCol > 0) {
+                for (int ci = 0; ci < nC; ci++) {
+                    for (int sl = 0; sl < nActiveClips; sl++) {
+                        int srcOff = (ci * nActiveClips + sl) * pack.ColCap;
+                        int dstOff = ci * pack.ColCap;
+                        for (int kCol = 0; kCol < pack.NCol; kCol++) {
+                            colHitsAgg[dstOff + kCol] += clipColHits[srcOff + kCol];
+                            colLimbAgg[dstOff + kCol] += clipColLimb[srcOff + kCol] * 0.01;
+                        }
+                    }
+                }
+            }
             GpuFloat4[] dumpR = null, dumpF = null;
             if (dumpMode) {
                 dumpR = new GpuFloat4[nC * pack.NumP];
@@ -2795,6 +3453,9 @@ __kernel void cloth_batch_solve_wg(
                 ClipStats = clipStats,
                 ClipHists = clipHists,
                 RestBulgeDyn = bulge,
+                ColContactHits = colHitsAgg,
+                ColLimbBlameMm = colLimbAgg,
+                CandColGeom = cColGeom,
                 DumpRest = dumpR,
                 DumpFrames = dumpF,
                 PackMs = packMs,
@@ -2816,6 +3477,8 @@ __kernel void cloth_batch_solve_wg(
             if (bDumpR != IntPtr.Zero) Cl.clReleaseMemObject(bDumpR);
             if (bDumpF != IntPtr.Zero) Cl.clReleaseMemObject(bDumpF);
             if (bClipHists != IntPtr.Zero) Cl.clReleaseMemObject(bClipHists);
+            if (bClipColHits != IntPtr.Zero) Cl.clReleaseMemObject(bClipColHits);
+            if (bClipColLimbBlame != IntPtr.Zero) Cl.clReleaseMemObject(bClipColLimbBlame);
             if (bEvalSimDummy != IntPtr.Zero) Cl.clReleaseMemObject(bEvalSimDummy);
         }
     }
@@ -2957,8 +3620,7 @@ __kernel void cloth_batch_solve_wg(
                 for (int s = 0; s < 30; s++) rt.Step(dstRefW, 1f / 60f, updateDisplay: false);
                 int localNan = 0;
                 foreach (var dc in clips) {
-                    rt.ResetToPose(dc.WorldPoses[0]);
-                    for (int s = 0; s < 30; s++) rt.Step(dc.WorldPoses[0], 1f / 60f, updateDisplay: false);
+                    ClothQaRunner.RunClipWarmup(rt, dc); // [Antigravity]
                     for (int f = 0; f < dc.NumFrames; f++) {
                         rt.Step(dc.WorldPoses[f], 1f / 60f, updateDisplay: false);
                         for (int k = 0; k < pack.NDyn; k++) {
@@ -3043,6 +3705,7 @@ __kernel void cloth_batch_solve_wg(
             decodedArr[idx] = ClothQaRunner.DecodeAnimContainerToTargetSkeleton(it.cid, it.ac, srcSkel, dstSkel, it.loops, innerParallelThreads: 1, maxFrames: it.maxFrames);
         });
         var clips = decodedArr.ToList();
+        ClothQaRunner.AttachWarmupBlendPoses(clips, dstSkel, dstRefW); // [Antigravity]
 
         using var dev = new OpenClDeviceContext(KernelSource, "cloth_batch_solve_wg");
         Console.WriteLine($"[GPU-BENCH v2-P1] OpenCL Device: {dev.DeviceName} ({dev.PlatformName} / {dev.PlatformVersion})");
@@ -3130,8 +3793,7 @@ __kernel void cloth_batch_solve_wg(
             int gf = 0;
             int lNan = 0;
             foreach (var dc in clips) {
-                rt.ResetToPose(dc.WorldPoses[0]);
-                for (int s = 0; s < 30; s++) rt.Step(dc.WorldPoses[0], 1f / 60f, updateDisplay: false);
+                ClothQaRunner.RunClipWarmup(rt, dc); // v3.7 fix: align RunBench CPU parity loop with 30-step smooth warmup [Antigravity]
                 for (int f = 0; f < dc.NumFrames; f++) {
                     rt.Step(dc.WorldPoses[f], 1f / 60f, updateDisplay: false);
                     var fp = new Vector3[pack.NumP];

@@ -129,6 +129,8 @@ internal static class Program {
         string partsPath = "";
         string outDir = "";
         string clipsSpec = "a000_020000:2,a000_023200:3,a000_027000:1,a000_050020:1";
+        bool clipsExplicit = false;
+        string examSpec = "";
         string skelPath = "";
         bool exportTelemetry = true;
         bool skipStatic = false;
@@ -157,6 +159,8 @@ internal static class Program {
         string batchEvalTarget = "";
         string exportBaseDir = "";
         int radarStride = 1;
+        string fullClipsSpec = "";
+        int fullRadarStride = 1;
 
         // GPU Stage-1/2/3 OpenCL flags
         bool runGpuBench = false;
@@ -169,6 +173,10 @@ internal static class Program {
         int gpuChunkCands = 32;
         int gpuMaxParticles = ClothQaGpuBatch.DefaultMaxGpuParticles;
         bool gpuStrictOrder = false;
+        bool gpuVisEnable = false;
+        string gpuVisPreset = "RELEASE_FULL";
+        int gpuVisFrameStride = 2;
+        int gpuStage1VisCams = 0;
         string gpuBenchSizes = "16,32,256,512";
 
         // Safe writeback mode (--apply-params <params.json|candidates.json>)
@@ -181,6 +189,9 @@ internal static class Program {
         // Read-only animation archive extraction mode (--extract-anims)
         bool extractAnimsMode = false;
         string gameDir = GetEnvPath("NIGHTREIGN_GAME_DIR");
+
+        // <1s static structure pre-flight audit (--audit-structure)
+        bool auditStructureMode = false;
 
         string NextVal(ref int i, string flag) {
             if (i + 1 >= args.Length) throw new ArgumentException($"Missing value after {flag}");
@@ -195,7 +206,8 @@ internal static class Program {
                 case "--parts": partsPath = NextVal(ref i, a); break;
                 case "--out": outDir = NextVal(ref i, a); break;
                 case "--anim-dir": animDir = NextVal(ref i, a); break;
-                case "--clips": clipsSpec = NextVal(ref i, a); break;
+                case "--clips": clipsSpec = NextVal(ref i, a); clipsExplicit = true; break;
+                case "--exam": examSpec = NextVal(ref i, a); break;
                 case "--skel": skelPath = NextVal(ref i, a); break;
                 case "--res": resFolder = NextVal(ref i, a); break;
                 case "--oodle": oodlePath = NextVal(ref i, a); break;
@@ -230,11 +242,30 @@ internal static class Program {
                 case "--stretch-scale": ov.StretchScale = ParseFloat(NextVal(ref i, a)); break;
                 case "--bend-scale": ov.BendScale = ParseFloat(NextVal(ref i, a)); break;
                 case "--lr-scale": ov.LocalRangeScale = ParseFloat(NextVal(ref i, a)); break;
+                // v3.7 orthogonal fine-tuning CLI flags [Antigravity]
+                case "--vert-stiff-scale": ov.VertStiffScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--ring-stiff-scale": ov.RingStiffScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--tether-stiff-scale": ov.TetherStiffScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--comp-len-scale": ov.CompLenScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--bend-vert-scale": ov.BendVertScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--bend-horiz-scale": ov.BendHorizScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--rest-curv-scale": ov.RestCurvScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--lr-depth-slope": ov.LrDepthSlope = ParseFloat(NextVal(ref i, a)); break;
+                case "--lr-front-scale": ov.LrMaxdFrontScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--lr-side-scale": ov.LrMaxdSideScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--lr-back-scale": ov.LrMaxdBackScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--lr-minn-delta-mm": ov.LrMinNDeltaMm = ParseFloat(NextVal(ref i, a)); break;
+                case "--lr-maxn-delta-mm": ov.LrMaxNDeltaMm = ParseFloat(NextVal(ref i, a)); break;
+                case "--lr-stiff-scale": ov.LrStiffScale = ParseFloat(NextVal(ref i, a)); break;
+                case "--particle-radius-delta-mm": ov.ParticleRadiusDeltaMm = ParseFloat(NextVal(ref i, a)); break;
+                case "--friction-scale": ov.FrictionScale = ParseFloat(NextVal(ref i, a)); break;
                 case "--collider-patches": ov.ColliderPatches = ClothQaRunner.ParseColliderPatchesArg(NextVal(ref i, a)); break;
 
                 case "--batch-eval": batchEvalTarget = NextVal(ref i, a); break;
                 case "--export-base-dir": exportBaseDir = NextVal(ref i, a); break;
                 case "--radar-stride": radarStride = Math.Clamp(int.Parse(NextVal(ref i, a), CultureInfo.InvariantCulture), 1, 4); break;
+                case "--full-clips": fullClipsSpec = NextVal(ref i, a); break;
+                case "--full-radar-stride": fullRadarStride = Math.Clamp(int.Parse(NextVal(ref i, a), CultureInfo.InvariantCulture), 1, 4); break;
 
                 case "--gpu-bench": runGpuBench = true; break;
                 case "--gpu-radar-bench": runGpuRadarBench = true; break;
@@ -242,6 +273,10 @@ internal static class Program {
                 case "--gpu-batch-eval": gpuBatchEvalTarget = NextVal(ref i, a); break;
                 case "--gpu-cands": gpuRecallCount = Math.Clamp(int.Parse(NextVal(ref i, a), CultureInfo.InvariantCulture), 16, 256); break;
                 case "--gpu-strict": gpuStrictOrder = true; break;
+                case "--vis-enable": gpuVisEnable = true; break;
+                case "--vis-preset": gpuVisPreset = NextVal(ref i, a); break;
+                case "--vis-frame-stride": gpuVisFrameStride = Math.Clamp(int.Parse(NextVal(ref i, a), CultureInfo.InvariantCulture), 1, 4); break;
+                case "--stage1-vis-cams": gpuStage1VisCams = Math.Clamp(int.Parse(NextVal(ref i, a), CultureInfo.InvariantCulture), 0, 14); break;
                 case "--gpu-parity": gpuParityCount = Math.Clamp(int.Parse(NextVal(ref i, a), CultureInfo.InvariantCulture), 1, 64); break;
                 case "--gpu-lws": gpuLocalWorkSize = Math.Clamp(int.Parse(NextVal(ref i, a), CultureInfo.InvariantCulture), 32, 256); break;
                 case "--gpu-chunk": gpuChunkCands = Math.Clamp(int.Parse(NextVal(ref i, a), CultureInfo.InvariantCulture), 1, 512); break;
@@ -270,6 +305,7 @@ internal static class Program {
                 case "--validate-clips": validateTarget = NextVal(ref i, a); break;
                 case "--extract-anims": extractAnimsMode = true; break;
                 case "--game-dir": gameDir = NextVal(ref i, a); break;
+                case "--audit-structure": auditStructureMode = true; break;
                 default:
                     throw new ArgumentException($"Unknown argument: {a}");
             }
@@ -279,9 +315,21 @@ internal static class Program {
             return ClothQaAnimExtractor.Run(gameDir, smithboxDir, outDir, oodlePath);
         }
 
+        if (auditStructureMode) {
+            if (string.IsNullOrEmpty(partsPath))
+                throw new ArgumentException("--parts is required for --audit-structure mode.");
+            return ClothQaStructureAudit.RunCliAudit(
+                partsPath, resFolder, oodlePath, clothFilter, scanOutJson,
+                animDir: animDir,
+                clipsSpec: clipsExplicit ? clipsSpec : "",
+                examSpec: examSpec,
+                skelPath: skelPath,
+                maxThreads: maxThreads);
+        }
+
         if (!string.IsNullOrEmpty(applyParamsPath)) {
             string singleCloth = (clothFilter != null && clothFilter.Count > 0) ? System.Linq.Enumerable.First(clothFilter) : "";
-            return ClothQaHkxWriter.Run(new ClothQaHkxWriter.ApplyOptions {
+            int applyRc = ClothQaHkxWriter.Run(new ClothQaHkxWriter.ApplyOptions {
                 SourcePartsPath = partsPath,
                 OutPartsPath = outPartsPath,
                 ParamsJsonPath = applyParamsPath,
@@ -295,6 +343,40 @@ internal static class Program {
                 OodlePath = oodlePath,
                 OutReportJsonPath = scanOutJson,
             });
+            // v3.8.1: Post-sync LO texture _l suffix audit without touching frozen ClothQaHkxWriter.cs [Antigravity]
+            if (applyRc == 0 && syncLoVariant && !string.IsNullOrWhiteSpace(outPartsPath)) {
+                try {
+                    var loAud = ClothQaStructureAudit.AuditLoTextureSuffix(outPartsPath, oodlePath);
+                    if (!string.IsNullOrWhiteSpace(scanOutJson) && File.Exists(scanOutJson)) {
+                        var rootNode = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(scanOutJson)) as System.Text.Json.Nodes.JsonObject;
+                        if (rootNode != null) {
+                            rootNode["lo_texture_audit"] = System.Text.Json.JsonSerializer.SerializeToNode(loAud);
+                            var jsonText = rootNode.ToJsonString(new System.Text.Json.JsonSerializerOptions {
+                                WriteIndented = true,
+                                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+                            });
+                            string tmpJson = scanOutJson + ".tmp." + Environment.ProcessId;
+                            File.WriteAllText(tmpJson, jsonText, new System.Text.UTF8Encoding(false));
+                            File.Move(tmpJson, scanOutJson, overwrite: true);
+                        }
+                    }
+                    if (loAud.Status != "PASS") {
+                        var prevColor = Console.ForegroundColor;
+                        try {
+                            if (!Console.IsOutputRedirected)
+                                Console.ForegroundColor = loAud.Status == "CRITICAL" ? ConsoleColor.Red : ConsoleColor.Yellow;
+                            Console.WriteLine($"LO_TEXTURE_AUDIT_{loAud.Status}: {loAud.SummaryCn}");
+                        } finally {
+                            if (!Console.IsOutputRedirected) Console.ForegroundColor = prevColor;
+                        }
+                    } else {
+                        Console.WriteLine($"LO_TEXTURE_AUDIT_PASS: {loAud.SummaryCn}");
+                    }
+                } catch (Exception loEx) {
+                    Console.Error.WriteLine($"LO_TEXTURE_AUDIT_ERROR: {loEx.Message}");
+                }
+            }
+            return applyRc;
         }
 
         if (runGpuBench) {
@@ -386,6 +468,13 @@ internal static class Program {
                 PartsBndPath = partsPath,
                 AnimDir = animDir,
                 ClipsSpec = clipsSpec,
+                FullClipsSpec = fullClipsSpec,
+                FullRadarStride = fullRadarStride,
+                ExportBaseDir = exportBaseDir,
+                VisEnable = gpuVisEnable,
+                VisPreset = gpuVisPreset,
+                VisFrameStride = gpuVisFrameStride,
+                Stage1VisCams = gpuStage1VisCams,
                 SkeletonArchivePath = skelPath,
                 ResFolder = resFolder,
                 OodlePath = oodlePath,
@@ -538,6 +627,10 @@ Simulation mode:
 
 In-memory multi-core batch evaluation (Stage 3 optimizer & calibration):
   ClothQaRunner.exe --batch-eval <candidates.json|-> --parts <dcx> --cloth <name> --clips <spec> [--out-json <res.json>]
+  ClothQaRunner.exe --gpu-batch-eval <candidates.json|-> --parts <dcx> --cloth <name> --clips <spec>
+    [--full-clips <spec>] [--full-radar-stride <1..4>] [--gpu-strict] [--gpu-chunk <N>] [--gpu-max-particles <N>]
+    [--vis-enable] [--vis-preset <RELEASE_FULL|COMBAT_BACK>] [--vis-frame-stride <1..4>] [--stage1-vis-cams <0|4|6|14>]
+  ClothQaRunner.exe --check-opencl
 
 Safe isolated _c.hkx whitelist parameter writeback & parity verification (Stage 3 M4):
   ClothQaRunner.exe --apply-params <params.json|candidates.json> --parts <orig.dcx> --out-parts <copy.dcx> [--cloth <name>] [--champion <1|2|3|id>] [--sync-lo] [--verify-clips <spec|none>] [--out-json <report.json>]

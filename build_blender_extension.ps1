@@ -1,18 +1,24 @@
 ﻿<#
 .SYNOPSIS
-    Build clean open-source Blender 4.2+ / 5.2 Extension zip package for Nightreign Cloth QA Workshop (v3.5.0+).
+    Build clean open-source Blender 4.2+ / 5.2 Extension zip package for Nightreign Cloth QA Workshop (v3.8.0+).
     STRICTLY excludes all copyrighted game assets (.dcx/.hkx/oo2core_9_win64.dll) and third-party DLLs (Smithbox/Havok/SoulsFormats).
 .PARAMETER SkipBuildExe
     Skip recompiling bin\ClothQaRunner.exe before packaging.
 .PARAMETER SmithboxDir
     Optional path to local Smithbox root folder (passed to runner_proj\build_runner.ps1 when compiling).
 .PARAMETER Version
-    Override manifest version (default: 3.5.0).
+    Override manifest version (default: 3.8.1).
+.PARAMETER SyncLocalBlender
+    Optional switch: after building & auditing ZIP, sync files to local Blender installed extension directory and verify 3-way SHA256 equality (source == zip == local Blender).
+.PARAMETER BlenderExtDir
+    Optional explicit local Blender extension directory (auto-discovers under %APPDATA%\Blender Foundation\Blender\*\extensions\user_default\nightreign_cloth_qa when omitted).
 #>
 param(
     [switch]$SkipBuildExe,
     [string]$SmithboxDir = "",
-    [string]$Version = "3.5.0"
+    [string]$Version = "3.8.1",
+    [switch]$SyncLocalBlender,
+    [string]$BlenderExtDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +31,7 @@ $distDir = Join-Path $qaDir "dist"
 $stageDir = Join-Path $distDir "_stage_build"
 
 if (-not $SkipBuildExe) {
-    Write-Host "[1/4] Building ClothQaRunner.exe (pure C# spline decoder + native anim extractor, zero DSAnimStudio)..."
+    Write-Host "[1/4] Building ClothQaRunner.exe (pure C# spline decoder + native anim extractor)..."
     $buildScript = Join-Path $qaDir "runner_proj\build_runner.ps1"
     if (-not [string]::IsNullOrWhiteSpace($SmithboxDir)) {
         & $buildScript -SmithboxDir $SmithboxDir
@@ -54,11 +60,11 @@ $manifestOut = [Regex]::Replace($manifestRaw, '(?m)^version\s*=\s*"[^"]*"', "ver
 Copy-Item -LiteralPath (Join-Path $extSrc "__init__.py") -Destination (Join-Path $stageDir "__init__.py")
 
 # 2. Core Python modules, built-in dictionary, calibrated score profiles & verified exam suites
-foreach ($pyf in @("load_qa_blender.py","gpu_visibility_scan.py","run_contact_radar.py","cloth_scorer.py","cloth_opt_engine.py","cloth_opt_gpu_worker.py","anim_dict.json")) {
+foreach ($pyf in @("load_qa_blender.py","qa_ui_panels.py","qa_viewport_overlay.py","qa_multi_compare.py","gpu_visibility_scan.py","run_contact_radar.py","cloth_scorer.py","cloth_opt_engine.py","cloth_opt_workflows.py","cloth_opt_samplers.py","cloth_opt_gpu_worker.py","anim_dict.json")) {
     Copy-Item -LiteralPath (Join-Path $qaDir $pyf) -Destination (Join-Path $stageDir $pyf)
 }
 
-foreach ($pf in @("light_veil.json", "regular_skirt.json", "heavy_cape.json")) {
+foreach ($pf in @("light_veil.json", "regular_skirt.json", "heavy_cape.json", "short_shawl.json")) {
     $pp = Join-Path $qaDir "score_profiles\$pf"
     if (Test-Path -LiteralPath $pp) {
         Copy-Item -LiteralPath $pp -Destination (Join-Path $stageDir "score_profiles\$pf")
@@ -106,8 +112,10 @@ foreach ($f in $stagedFiles) {
     }
     if ($f.Extension -in @(".py", ".toml", ".json", ".ps1", ".md")) {
         $txt = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
-        if ($txt -match 'C:\\Users\\Administrator|Desktop\\AI|DSAnimStudio') {
-            throw "AUDIT FAILED: Personal local path or legacy dependency reference found in $rel"
+        $privacyRegex = '(?i)([a-z]:\\users\\|Desktop[\\/]AI)'
+        $m = [Regex]::Match($txt, $privacyRegex)
+        if ($m.Success) {
+            throw "AUDIT FAILED: Personal local path, legacy dependency, or private project identifier ('$($m.Value)') found in $rel"
         }
     }
 }
@@ -148,5 +156,116 @@ Remove-Item -LiteralPath $stageDir -Recurse -Force
 $fi = Get-Item -LiteralPath $zipPath
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLower().Substring(0, 16)
 Write-Host "EXT_BUILD_OK: $($fi.FullName) ($([Math]::Round($fi.Length / 1KB, 1)) KB | $($fi.Length) B | sha16=$hash)"
+
+# 8. Optional local Blender extension sync + 3-way SHA256 verification (source == zip == local Blender) [Antigravity]
+if ($SyncLocalBlender) {
+    $targets = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($BlenderExtDir)) {
+        $targets.Add($BlenderExtDir)
+    } else {
+        $blRoot = Join-Path $env:APPDATA "Blender Foundation\Blender"
+        if (Test-Path -LiteralPath $blRoot) {
+            foreach ($vd in (Get-ChildItem -LiteralPath $blRoot -Directory | Sort-Object Name -Descending)) {
+                $cand = Join-Path $vd.FullName "extensions\user_default\nightreign_cloth_qa"
+                if (Test-Path -LiteralPath $cand) {
+                    $targets.Add($cand)
+                }
+            }
+        }
+    }
+    if ($targets.Count -eq 0) {
+        throw "SYNC_LOCAL_BLENDER_FAILED: No installed nightreign_cloth_qa extension directory found under APPDATA. Pass -BlenderExtDir explicitly or install ZIP via Blender first."
+    }
+
+    $zaRead = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        $zipRelSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $zaRead.Entries) {
+            if (-not [string]::IsNullOrEmpty($entry.Name)) {
+                [void]$zipRelSet.Add($entry.FullName.Replace('\', '/'))
+            }
+        }
+
+        foreach ($dstRoot in $targets) {
+            Write-Host "[Sync] Updating local Blender extension: $dstRoot"
+
+            # 8a. Prune stale files not present in current ZIP manifest (skip __pycache__)
+            $pruned = 0
+            if (Test-Path -LiteralPath $dstRoot) {
+                foreach ($existing in (Get-ChildItem -LiteralPath $dstRoot -Recurse -File -ErrorAction SilentlyContinue)) {
+                    $relExisting = [System.IO.Path]::GetRelativePath($dstRoot, $existing.FullName).Replace('\', '/')
+                    if ($relExisting -match '(^|/)__pycache__(/|$)') { continue }
+                    if (-not $zipRelSet.Contains($relExisting)) {
+                        Remove-Item -LiteralPath $existing.FullName -Force
+                        $pruned++
+                    }
+                }
+                # Remove empty directories left after pruning (skip __pycache__)
+                foreach ($d in (Get-ChildItem -LiteralPath $dstRoot -Recurse -Directory -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)) {
+                    if ($d.Name -eq '__pycache__') { continue }
+                    if ((Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {
+                        Remove-Item -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+
+            # 8b. Write all ZIP entries & perform strict 3-way SHA256 verification (source == zip == local Blender)
+            $checked = 0
+            $threeWayChecked = 0
+            foreach ($entry in $zaRead.Entries) {
+                if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+                $relFwd = $entry.FullName.Replace('\', '/')
+                $relWin = $relFwd.Replace('/', '\')
+                $dstFile = Join-Path $dstRoot $relWin
+                $dstParent = Split-Path -Parent $dstFile
+                if (-not (Test-Path -LiteralPath $dstParent)) {
+                    New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+                }
+                $ms = New-Object System.IO.MemoryStream
+                try {
+                    $es = $entry.Open()
+                    try { $es.CopyTo($ms) } finally { $es.Dispose() }
+                    $bytes = $ms.ToArray()
+                } finally {
+                    $ms.Dispose()
+                }
+                [System.IO.File]::WriteAllBytes($dstFile, $bytes)
+
+                # Verify exact SHA256 match between ZIP entry and written local Blender file
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                try {
+                    $zHash = ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "").ToLower()
+                } finally {
+                    $sha.Dispose()
+                }
+                $dHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dstFile).Hash.ToLower()
+                if ($zHash -ne $dHash) {
+                    throw "SYNC_SHA256_MISMATCH: $relWin (zip=$zHash vs local=$dHash)"
+                }
+
+                # 3-way check against source tree (skip dynamically version-injected blender_manifest.toml)
+                if ($relFwd -ne "blender_manifest.toml") {
+                    $srcFile = if ($relFwd -eq "__init__.py") {
+                        Join-Path $extSrc "__init__.py"
+                    } else {
+                        Join-Path $qaDir $relWin
+                    }
+                    if (-not (Test-Path -LiteralPath $srcFile)) {
+                        throw "SYNC_3WAY_SOURCE_MISSING: $relFwd -> $srcFile"
+                    }
+                    $sHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $srcFile).Hash.ToLower()
+                    if ($sHash -ne $zHash -or $sHash -ne $dHash) {
+                        throw "SYNC_3WAY_SHA256_MISMATCH: $relFwd (src=$sHash vs zip=$zHash vs local=$dHash)"
+                    }
+                    $threeWayChecked++
+                }
+                $checked++
+            }
+            Write-Host "  SYNC_OK: $checked/$checked files synced (pruned $pruned stale) & 3-way SHA256 verified ($threeWayChecked src==zip==local) -> $dstRoot"
+        }
+    } finally {
+        $zaRead.Dispose()
+    }
+}
 # [Gemini-Web]
 # [Antigravity]

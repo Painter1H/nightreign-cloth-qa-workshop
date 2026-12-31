@@ -13,13 +13,12 @@
 
 ## 2. 致谢的开源项目与工具生态
 
-本项目在离线解析与工作流中依赖或配合以下优秀社区项目（请尊重其各自原始开源协议）：
+本项目在离线解析、并行计算与工作流中依赖或配合以下优秀社区项目（请尊重其各自原始开源协议）：
 - **Smithbox**（vawser 及贡献者）— 提供 `Andre.Core`、`Andre.SoulsFormats`、`Andre.IO` 及 `Havok.hk2018` / `HavokTypeRegistry20180100_NR.xml`：https://github.com/vawser/Smithbox
 - **SoulsFormats**（TKGP / JKAnderson 及社区维护者）— 魂系容器与 FLVER2 格式解析库
 - **HKLib / Havok.Files** — Havok 2018 序列化与类型定义支持
 - **Mod Engine 3 (ME3)** — 用于离线隔离加载 Mod 测试：https://github.com/garyttierney/me3
 - **Blender**（Blender Foundation）— 4.2+ / 5.x 3D 视口、Extension 插件体系与 GPU 离屏渲染接口
+- **NumPy**（NumPy Developers）— 随 Blender 内置提供，用于内置 QMC、4 通道 Morris 敏感度筛选与 Full CMA-ES 三风格进化引擎（BSD License）：https://numpy.org/
 - **Optuna**（Preferred Networks）— 可选的高级多目标超参数搜索引擎（MIT License）：https://github.com/optuna/optuna
-- **OpenCL**（Khronos Group）— 用于本地显卡批量物理初试与均匀网格穿模雷达加速
-
-*—— by Antigravity*
+- **OpenCL**（Khronos Group）— 用于本地显卡批量物理初试、均匀网格穿模雷达（Track A/B/C）与同显存 14 机位可见性光栅化加速

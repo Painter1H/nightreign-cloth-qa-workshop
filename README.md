@@ -1,6 +1,6 @@
-# 黑夜君临 · 布料可视化工坊（Nightreign Cloth QA Workshop）v3.5.0
+# 黑夜君临 · 布料可视化工坊（Nightreign Cloth QA Workshop）v3.8.1
 
-> 一套专为《艾尔登法环：黑夜君临》（Elden Ring Nightreign）人物替换 Mod 作者打造的 **Blender 4.2+ / 5.x 插件**：不用反复开关游戏，在 Blender 视口里就能 **60 FPS 预览真机级 Havok 2018 布料物理、一眼定位穿模、热更新实时调参、同屏 A/B 对比，并借助 OpenCL 显卡加速自动「炼丹」找最优参数与碰撞体尺寸，最后安全克隆独立 ME3 测试副本**。
+> 一套专为《艾尔登法环：黑夜君临》（Elden Ring Nightreign）人物替换 Mod 作者打造的 **Blender 4.2+ / 5.x 插件与 CLI 工程工具链**：不用反复开关游戏，在 Blender 视口里就能 **60 FPS 预览真机级 Havok 2018 布料物理、`<1s` 静态/动态结构预检、2~4 套全模型同屏并排对比、热更新实时调参，并借助 OpenCL 1.2 全显存零落盘 14 机位自动「炼丹」与多层服装自动串联接力，最后安全克隆独立 ME3 测试副本**。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Blender](https://img.shields.io/badge/Blender-4.2%2B%20%2F%205.2%20LTS-orange.svg)](https://www.blender.org/)
@@ -10,23 +10,34 @@
 
 ## 核心功能一览
 
-1. **物理透视眼 & 60 FPS 流畅回放**
-   - 直接读取 `.partsbnd.dcx` 中的 FLVER2 网格与 Havok 2018 `_c.hkx` 布料物理，逐帧仿真并在 Blender 中流畅回放。
-   - 支持碰撞胶囊（含 `+pR` 粒子半径外扩壳）、`LocalRange` 限位针、拉伸/深度热力图、以及硬件深度测试双色穿模高亮（**深红=布料穿身、橙红=布料互穿**）。
-2. **内置 62 条官方中文动作词典 & 角色专属考卷**
-   - 内置常用跑/走/冲刺/180°急转/跳落/法术/夜行者技艺绝招词典，支持导入外部词典或直接扫描任意 `.anibnd.dcx` / `.hkx`。
-   - 内置经 5 项体检通过的「女爵」与「隐士」专属考卷（支持单考或去重联考）。
-3. **实时调参与同屏 A/B 对比（支持 10 步 Ctrl+Z 撤销）**
-   - 吸管戳选单部位即可约 1~2 秒原地零闪烁热刷新；支持叠影、半透、并排三种 A/B 对比模式与自动参数 Diff。
-   - 内置校准过的游戏第三人称镜头（`QA_GameCam`）与 14 机位显眼度扫描，精准揪出玩家真正看得见的穿帮帧并一键跳转。
-4. **v3.5.0 自动进化炼丹（OpenCL GPU 秒级初试 + GPU 14 机位复试）**
-   - **OpenCL 显卡初试加速**：在本地独立显卡上并行求解物理与双轨穿模雷达，支持 `150 / 300 / 480` 组快速档位；遇到超密网格或无 OpenCL 显卡时**自动无感回退多核 CPU**。
-   - **物理 × 碰撞体两段式联合优化**：自动把身体碰撞胶囊按人体部位左右严格镜像分组微调，配合**站立防鼓包红线**，只搜 100% 真机 `_c.hkx` 可写回的合法参数，最终输出 **#1 稳健防穿 / #2 均衡推荐 / #3 飘逸灵动** 三套冠军方案。
-   - **安全隔离写回**：一键克隆独立的 ME3 测试副本（含远景 `_l` 同步与离线 `.me3` 配置），自动做 `< 0.1 mm` 离线仿真对账，**绝不修改你的原 Mod 文件**。
+1. **物理透视眼、60 FPS 流畅回放与 `<1s` 前置结构体检**
+   - 直接读取 `.partsbnd.dcx` 中的 FLVER2 网格与 Havok 2018 `_c.hkx` 布料物理，逐帧仿真并在 Blender 视口流畅回放。
+   - **6 项前置结构预检 + LO `_l` 贴图后缀审计**：不到 1 秒即可揪出误钉 `OP[5]` 暗桩、稀疏列距/切弦长边、直系关节碰撞体接缝裂口（Check 5）、**碰撞体半径断崖预警（Check-5b）**、闭环底摆覆盖步幅预算（Check 6）及远景 `_l` 贴图后缀缺失，并在 3D 视口实时高亮问题点线。
+   - 硬件深度测试双色穿模高亮（**深红=布料穿身、橙红=布料互穿**）、同域自穿模检测（Track C）、碰撞胶囊（含 `+pR` 粒子半径外扩壳）、`LocalRange` 限位针与热力图层。
+2. **精简 4+5 N-Panel 界面、2~4 套并排对比与实时热调参**
+   - 4 个主面板（**看片主控**、**动作试播**、**视角与穿模排错**、**AI 成果验收**）+ 5 个原生默认折叠子面板（**环境与历史缓存**、**多方案全模型并排**、**词典管理**、**手动微调物理**、**本地发起炼丹**，`qa_ui_panels.py`），配合进程级单例视口叠加层（`qa_viewport_overlay.py`），消除跨 `.blend` 切换重影。
+   - **2~4 套全模型独立同屏并排对比**（`qa_multi_compare.py`），同时保留叠影 / 半透 / 并排 A/B 对比与自动参数 Diff。
+   - 吸管戳选单部位约 1~2 秒原地零闪烁热刷新，支持 10 步撤销快照池与 62 条官方中文动作词典；内置 3 套已签字转正的官方角色考卷（**女爵 Duchess**、**隐士 Recluse**、**追踪者 Wylder**，支持主次权重去重联考）。
+3. **v3.8.1 自动进化炼丹（OpenCL 全显存 14 机位零落盘 + 多域自动串联接力）**
+   - **全显存零落盘 14 机位可见性光栅化**：纯 OpenCL 1.2 核（`ClothQaGpuVisScan.cs`）在显存内直接完成 14 机位真实遮挡与穿模像素统计，初试默认开启 6 机位真视觉直筛，复试全显存零 `.f32` 落盘，无 OpenCL 显卡或超显存护栏时**自动无感回退多核 CPU + 无头 Blender 扫描**。
+   - **零依赖权威采样引擎**：QMC 冷启动 + 4 通道 Morris 全局敏感度筛选 + 纯 NumPy Full CMA-ES **三风格并行管理器**（均衡 / 稳健防穿 / 飘逸灵动），配合 4 套 v3 通用骨架评分卡（`light_veil`、`regular_skirt`、`heavy_cape`、`short_shawl`）、连续穿帮事件与 CVaR 尾部风险裁判、长卷尖峰折痕网格尺度归一化与防稀释机制。
+   - **全套实战工作流与多域串联接力**：支持专属评分卡校准（`--calibrate-profile`）、多方案同尺盲比（`--compare-parts`）、Top-5 病灶归因卡，以及 `--chain-domains` 多层服装自动排序串联接力与前序域防回退门禁。
+   - **安全隔离写回**：一键克隆独立的 ME3 测试副本（含远景 `_l` 同步与离线 `.me3` 配置），自动做 `0.0000 mm` 级 60Hz 离线仿真对账，**绝不修改你的原 Mod 文件**。
 
 ---
 
-## 运行环境要求（极简：只需 Smithbox，无需 DSAnimStudio）
+## 版本演进（v3.5.0 → v3.8.1）
+
+| 版本 | 核心里程碑 |
+| :--- | :--- |
+| **v3.6.0** | `<1s` 静态结构预检（`ClothQaStructureAudit.cs`）；GPU/CPU 同口径折痕、下摆反卷、局部揉团面积保留率指标；新增 `short_shawl` 评分卡；轨道 B 互穿分账、主次联考权重与基础动作防回退门禁。 |
+| **v3.7.0** | 6 项引擎不变量与 16 项正交精雕旋钮；4 套评分卡升级为 v3 通用骨架；肢体外露探针、动态气球/横向撕裂/瞬跳指标；Check 5（关节碰撞体裂口）与 Check 6（闭环底摆步幅预算）动态体检；`cloth_opt_workflows.py` 校准/盲比/闭环多轮精磨工作流。 |
+| **v3.8.0** | 纯 OpenCL 1.2 全显存 14 机位零落盘可见性光栅化（`ClothQaGpuVisScan.cs`）与初试 6 机位真视觉直筛；QMC + 4 通道 Morris 筛选 + 三风格 Full CMA-ES 采样器（`cloth_opt_samplers.py`）；Track C 同域自穿模检测；Top-5 病灶归因卡；`--chain-domains` 单/多域自动串联接力与防回退门禁；`qa_ui_panels.py` 面板重构与永久回归套件 `tests/run_regression.py`。 |
+| **v3.8.1** | LO `_l` 贴图后缀审计；Check-5b 碰撞体半径断崖预警与膝/肘桥接球严格过滤；长卷尖峰折痕网格尺度归一化与 Top-5 防稀释；进程级单例 `qa_viewport_overlay.py`；2~4 套全模型同屏并排对比 `qa_multi_compare.py`；`build_blender_extension.ps1 -SyncLocalBlender` 三方 SHA256 同步校验；独立盲审全量修复与 `--all` 13/13 回归全绿。 |
+
+---
+
+## 运行环境要求（极简：仅需 Smithbox）
 
 本插件**不夹带任何游戏版权资产和第三方 DLL**，使用前请确认本机具备以下 4 项免费环境：
 
@@ -37,33 +48,38 @@
 | **Smithbox 3.0+** | 提供开源 Havok/SoulsFormats 解析库与 NR 注册表 | [Smithbox Releases](https://github.com/vawser/Smithbox/releases) |
 | **正版《黑夜君临》游戏目录** | 仅只读读取 `oo2core_9_win64.dll` 与提取 6 个 `c0000` 动作包 | Steam 正版安装目录 |
 
-> **可选增强**：安装 `Optuna` 后自动炼丹更聪明；插件设置页提供 **「一键安装 Optuna」按钮**，不装也会自动用内置 NumPy 引擎正常运行。
+> **可选增强**：默认内置纯 NumPy Full CMA-ES 三风格引擎，无需任何额外包即可满血炼丹；如需切换 TPE 引擎，可在插件设置页点击 **「一键安装 Optuna」**。
 
 ---
 
 ## 5 分钟零基础安装步骤
 
 - 人类点鼠标安装请看 👉 **[零基础保姆级安装教程 (docs/INSTALL_GUIDE_ZH.md)](docs/INSTALL_GUIDE_ZH.md)**
-- 直接交给 AI 助手（Antigravity / Claude Code / Codex / Cursor 等）自动跑 CLI 炼丹与写回，请直接把本仓库交给 AI，它会自动读取根目录的 👉 **[AI Agent 操作指南 (AGENTS.md)](AGENTS.md)**
+- 直接交给 AI 助手（Claude Code / Codex / Cursor 等）自动跑 CLI 体检、炼丹与写回，请把本仓库交给 AI，它会自动读取根目录的 👉 **[AI Agent 操作指南 (AGENTS.md)](AGENTS.md)**
 
-1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新的 **`nightreign_cloth_qa_v3.5.0.zip`**（不用解压）。
+1. 前往本仓库右侧 **[Releases](../../releases)** 页面，下载最新的 **`nightreign_cloth_qa_v3.8.1.zip`**（不用解压）。
 2. 打开 Blender → 顶部菜单 **编辑 (Edit)** → **偏好设置 (Preferences)** → **获取扩展 (Get Extensions)** → 右上角下拉箭头 → **从磁盘安装 (Install from Disk...)** → 选中下载的 `.zip` 文件。
 3. 勾选启用「**黑夜君临 · 布料可视化工坊**」，展开插件设置页，只需配置 **2~3 个路径**：
    - **Smithbox 根目录**：指向你本机解压好的 Smithbox 文件夹；
    - **游戏 Game 目录**：通常会自动探测 Steam 路径，未自动填出时手动指向 `ELDEN RING NIGHTREIGN\Game`；
    - **动作库目录**：直接点环境自检第 5 项右侧的 **「一键只读提取动作包」**，插件会自动用你本机的 Smithbox 从正版游戏提取 6 个 `c0000` 动作包（绝不改动游戏本体文件，约 10 秒完成）。
-4. （可选）点第 6 项右侧 **「一键安装 Optuna」**，等出现绿勾即可。
-5. 回到 3D 视口，按键盘 **`N`** 键展开右侧边栏 → 点击 **`Cloth QA`** 标签页 → 选择你的 `.partsbnd.dcx` 皮肤包 → 点击 **「一键试播此皮肤包」** 开始体验！
+4. 回到 3D 视口，按键盘 **`N`** 键展开右侧边栏 → 点击 **`Cloth QA`** 标签页 → 选择你的 `.partsbnd.dcx` 皮肤包 → 点击 **「一键试播此皮肤包」** 开始体验！
 
 ---
 
-## 从源码自行构建（开发者可选）
+## 从源码自行构建与回归测试（开发者可选）
 
 ```powershell
 # 1. 需要 .NET 10 SDK、PowerShell 7 (pwsh) 与本机 Smithbox 3.0+
-.\build_blender_extension.ps1 -SmithboxDir "你的Smithbox根目录" -Version "3.5.0"
+.\build_blender_extension.ps1 -SmithboxDir "<你的Smithbox根目录>" -Version "3.8.1"
 
-# 2. 产物会生成在 dist\nightreign_cloth_qa_v3.5.0.zip（自带版权与脱敏自动审计）
+# 2. 可选：构建后自动同步至本机已安装的 Blender 扩展目录并做 源码==ZIP==本机 三方 SHA256 校对
+.\build_blender_extension.ps1 -SmithboxDir "<你的Smithbox根目录>" -Version "3.8.1" -SyncLocalBlender
+
+# 3. 产物会生成在 dist\nightreign_cloth_qa_v3.8.1.zip（自带版权与脱敏自动审计）
+
+# 4. 运行永久回归测试（默认 --fast 约 1~5 秒，零外部资产依赖；--all 含 OpenCL GPU 回归锁）
+python tests\run_regression.py --fast
 ```
 
 ---
@@ -80,5 +96,3 @@
 ## 协议
 
 本项目采用 **[MIT License](LICENSE)** 开源，维护者：**Painter1H**。
-
-*—— by Antigravity*

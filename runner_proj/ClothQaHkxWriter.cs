@@ -157,6 +157,28 @@ public static class ClothQaHkxWriter {
                 case "bendscale": ov.BendScale = prop.Value.GetSingle(); break;
                 case "localrangescale":
                 case "lrscale": ov.LocalRangeScale = prop.Value.GetSingle(); break;
+                // v3.7 orthogonal fine-tuning knobs [Antigravity]
+                case "vertstiffscale": ov.VertStiffScale = prop.Value.GetSingle(); break;
+                case "ringstiffscale": ov.RingStiffScale = prop.Value.GetSingle(); break;
+                case "tetherstiffscale": ov.TetherStiffScale = prop.Value.GetSingle(); break;
+                case "complenscale": ov.CompLenScale = prop.Value.GetSingle(); break;
+                case "bendvertscale": ov.BendVertScale = prop.Value.GetSingle(); break;
+                case "bendhorizscale": ov.BendHorizScale = prop.Value.GetSingle(); break;
+                case "restcurvscale": ov.RestCurvScale = prop.Value.GetSingle(); break;
+                case "lrdepthslope": ov.LrDepthSlope = prop.Value.GetSingle(); break;
+                case "lrmaxdfrontscale":
+                case "lrfrontscale": ov.LrMaxdFrontScale = prop.Value.GetSingle(); break;
+                case "lrmaxdsidescale":
+                case "lrsidescale": ov.LrMaxdSideScale = prop.Value.GetSingle(); break;
+                case "lrmaxdbackscale":
+                case "lrbackscale": ov.LrMaxdBackScale = prop.Value.GetSingle(); break;
+                case "lrminndeltamm":
+                case "lrminnbackdeltamm": ov.LrMinNDeltaMm = prop.Value.GetSingle(); break;
+                case "lrmaxndeltamm":
+                case "lrmaxnfrontdeltamm": ov.LrMaxNDeltaMm = prop.Value.GetSingle(); break;
+                case "lrstiffscale": ov.LrStiffScale = prop.Value.GetSingle(); break;
+                case "particleradiusdeltamm": ov.ParticleRadiusDeltaMm = prop.Value.GetSingle(); break;
+                case "frictionscale": ov.FrictionScale = prop.Value.GetSingle(); break;
                 case "colliderpatches": ov.ColliderPatches = ClothQaRunner.ParseColliderPatchesJson(prop.Value); break;
             }
         }
@@ -238,57 +260,171 @@ public static class ClothQaHkxWriter {
             summary["gravityScale"] = gs;
         }
 
-        // 4. Constraint stiffness & LocalRange scaling (100% shared formulas with ClothQaRunner.cs!)
+        // 4. Constraint stiffness, LocalRange, & particle radius/friction scaling (100% shared formulas with ClothQaRunner.cs!) [Antigravity]
+        var refW = ClothQaRunner.ComputeRefWorldPoses(skel);
+        var restPos = sc.m_simClothPoses[0].m_positions;
         float cst = ClothQaRunner.ClothSimRuntime.ComputeAdaptStiffnessFactor(cfg.m_adaptConstraintStiffness, finalSubSteps);
         float stretchScale = ov.StretchScale.HasValue ? Math.Clamp(ov.StretchScale.Value, 0.05f, 5.0f) : 1.0f;
         float bendScale = ov.BendScale.HasValue ? Math.Clamp(ov.BendScale.Value, 0.05f, 5.0f) : 1.0f;
         float lrScale = ov.LocalRangeScale.HasValue ? Math.Clamp(ov.LocalRangeScale.Value, 0.10f, 5.0f) : 1.0f;
+        float vertStiffScale = ov.VertStiffScale.HasValue ? Math.Clamp(ov.VertStiffScale.Value, 0.05f, 5.0f) : 1.0f;
+        float ringStiffScale = ov.RingStiffScale.HasValue ? Math.Clamp(ov.RingStiffScale.Value, 0.05f, 5.0f) : 1.0f;
+        float tetherStiffScale = ov.TetherStiffScale.HasValue ? Math.Clamp(ov.TetherStiffScale.Value, 0.05f, 5.0f) : 1.0f;
+        float compLenScale = ov.CompLenScale.HasValue ? Math.Clamp(ov.CompLenScale.Value, 0.20f, 1.50f) : 1.0f;
+        float bendVertScale = ov.BendVertScale.HasValue ? Math.Clamp(ov.BendVertScale.Value, 0.05f, 5.0f) : 1.0f;
+        float bendHorizScale = ov.BendHorizScale.HasValue ? Math.Clamp(ov.BendHorizScale.Value, 0.05f, 5.0f) : 1.0f;
+        float restCurvScale = ov.RestCurvScale.HasValue ? Math.Clamp(ov.RestCurvScale.Value, 0.0f, 1.50f) : 1.0f;
+        float lrDepthSlope = ov.LrDepthSlope.HasValue ? Math.Clamp(ov.LrDepthSlope.Value, -0.80f, 0.80f) : 0.0f;
+        float lrFrontScale = ov.LrMaxdFrontScale.HasValue ? Math.Clamp(ov.LrMaxdFrontScale.Value, 0.20f, 3.0f) : 1.0f;
+        float lrSideScale = ov.LrMaxdSideScale.HasValue ? Math.Clamp(ov.LrMaxdSideScale.Value, 0.20f, 3.0f) : 1.0f;
+        float lrBackScale = ov.LrMaxdBackScale.HasValue ? Math.Clamp(ov.LrMaxdBackScale.Value, 0.20f, 3.0f) : 1.0f;
+        float lrMinNDeltaM = ov.LrMinNDeltaMm.HasValue ? Math.Clamp(ov.LrMinNDeltaMm.Value, -100f, 100f) * 0.001f : 0.0f;
+        float lrMaxNDeltaM = ov.LrMaxNDeltaMm.HasValue ? Math.Clamp(ov.LrMaxNDeltaMm.Value, -100f, 100f) * 0.001f : 0.0f;
+        float lrStiffScale = ov.LrStiffScale.HasValue ? Math.Clamp(ov.LrStiffScale.Value, 0.05f, 2.0f) : 1.0f;
+        float pRadDeltaM = ov.ParticleRadiusDeltaMm.HasValue ? Math.Clamp(ov.ParticleRadiusDeltaMm.Value, -15f, 20f) * 0.001f : 0.0f;
+        float fricScale = ov.FrictionScale.HasValue ? Math.Clamp(ov.FrictionScale.Value, 0.0f, 5.0f) : 1.0f;
 
-        int linksScaled = 0, bendsScaled = 0, stretchesScaled = 0, lrScaled = 0;
+        bool doAnisoLink = MathF.Abs(vertStiffScale - 1.0f) > 1e-6f || MathF.Abs(ringStiffScale - 1.0f) > 1e-6f;
+        bool doLinkStiff = doAnisoLink || MathF.Abs(stretchScale - 1.0f) > 1e-6f;
+        bool doCompLen = MathF.Abs(compLenScale - 1.0f) > 1e-6f;
+        float effTetherScale = stretchScale * tetherStiffScale;
+        bool doTetherStiff = MathF.Abs(effTetherScale - 1.0f) > 1e-6f;
+        bool doAnisoBend = MathF.Abs(bendVertScale - 1.0f) > 1e-6f || MathF.Abs(bendHorizScale - 1.0f) > 1e-6f;
+        bool doBendStiff = doAnisoBend || MathF.Abs(bendScale - 1.0f) > 1e-6f;
+        bool doRestCurv = MathF.Abs(restCurvScale - 1.0f) > 1e-6f;
+        bool hasV37Lr = MathF.Abs(lrDepthSlope) > 1e-6f ||
+            MathF.Abs(lrFrontScale - 1.0f) > 1e-6f || MathF.Abs(lrSideScale - 1.0f) > 1e-6f || MathF.Abs(lrBackScale - 1.0f) > 1e-6f ||
+            MathF.Abs(lrMinNDeltaM) > 1e-7f || MathF.Abs(lrMaxNDeltaM) > 1e-7f;
+        bool doLrDist = hasV37Lr || MathF.Abs(lrScale - 1.0f) > 1e-6f;
+        bool doLrStiff = MathF.Abs(lrStiffScale - 1.0f) > 1e-6f;
+        ClothQaRunner.ClothGeomBasis gBasis = hasV37Lr ? ClothQaRunner.ComputeClothGeomBasis(sc, refW, pelvisIdx) : null;
+
+        int linksScaled = 0, compLensScaled = 0, bendsScaled = 0, restCurvsScaled = 0, stretchesScaled = 0, lrScaled = 0, lrSetsStiffScaled = 0;
         foreach (var cs in sc.m_staticConstraintSets) {
-            if (cs is hclCompressibleLinkConstraintSet cmpCs && MathF.Abs(stretchScale - 1.0f) > 1e-6f) {
+            if (cs is hclCompressibleLinkConstraintSet cmpCs && (doLinkStiff || doCompLen)) {
                 foreach (var lk in cmpCs.m_links) {
-                    float imSum = sc.m_particleDatas[lk.m_particleA].m_invMass + sc.m_particleDatas[lk.m_particleB].m_invMass;
-                    lk.m_stiffness = ClothQaRunner.ClothSimRuntime.ScaleLinkStiffness(lk.m_stiffness, imSum, cst, stretchScale);
-                    linksScaled++;
+                    if (doLinkStiff) {
+                        float imSum = sc.m_particleDatas[lk.m_particleA].m_invMass + sc.m_particleDatas[lk.m_particleB].m_invMass;
+                        float effS = stretchScale;
+                        if (doAnisoLink) {
+                            var pa = new Vector3(restPos[lk.m_particleA].X, restPos[lk.m_particleA].Y, restPos[lk.m_particleA].Z);
+                            var pb = new Vector3(restPos[lk.m_particleB].X, restPos[lk.m_particleB].Y, restPos[lk.m_particleB].Z);
+                            float vw = ClothQaRunner.ComputeEdgeVertWeight(pa, pb);
+                            effS = stretchScale * (ringStiffScale + (vertStiffScale - ringStiffScale) * vw);
+                        }
+                        lk.m_stiffness = ClothQaRunner.ClothSimRuntime.ScaleLinkStiffness(lk.m_stiffness, imSum, cst, effS);
+                        linksScaled++;
+                    }
+                    if (doCompLen) {
+                        lk.m_compressionLength = ClothQaRunner.ClothSimRuntime.ScaleCompLength(lk.m_compressionLength, lk.m_restLength, compLenScale);
+                        compLensScaled++;
+                    }
                 }
-            } else if (cs is hclStandardLinkConstraintSet stdCs && MathF.Abs(stretchScale - 1.0f) > 1e-6f) {
+            } else if (cs is hclStandardLinkConstraintSet stdCs && doLinkStiff) {
                 foreach (var lk in stdCs.m_links) {
                     float imSum = sc.m_particleDatas[lk.m_particleA].m_invMass + sc.m_particleDatas[lk.m_particleB].m_invMass;
-                    lk.m_stiffness = ClothQaRunner.ClothSimRuntime.ScaleLinkStiffness(lk.m_stiffness, imSum, cst, stretchScale);
+                    float effS = stretchScale;
+                    if (doAnisoLink) {
+                        var pa = new Vector3(restPos[lk.m_particleA].X, restPos[lk.m_particleA].Y, restPos[lk.m_particleA].Z);
+                        var pb = new Vector3(restPos[lk.m_particleB].X, restPos[lk.m_particleB].Y, restPos[lk.m_particleB].Z);
+                        float vw = ClothQaRunner.ComputeEdgeVertWeight(pa, pb);
+                        effS = stretchScale * (ringStiffScale + (vertStiffScale - ringStiffScale) * vw);
+                    }
+                    lk.m_stiffness = ClothQaRunner.ClothSimRuntime.ScaleLinkStiffness(lk.m_stiffness, imSum, cst, effS);
                     linksScaled++;
                 }
-            } else if (cs is hclStretchLinkConstraintSet strCs && MathF.Abs(stretchScale - 1.0f) > 1e-6f) {
+            } else if (cs is hclStretchLinkConstraintSet strCs && doTetherStiff) {
                 foreach (var lk in strCs.m_links) {
-                    lk.m_stiffness = ClothQaRunner.ClothSimRuntime.ScaleStretchStiffness(lk.m_stiffness, cst, stretchScale);
+                    lk.m_stiffness = ClothQaRunner.ClothSimRuntime.ScaleStretchStiffness(lk.m_stiffness, cst, effTetherScale);
                     stretchesScaled++;
                 }
-            } else if (cs is hclBendStiffnessConstraintSet bndCs && MathF.Abs(bendScale - 1.0f) > 1e-6f) {
+            } else if (cs is hclBendStiffnessConstraintSet bndCs && (doBendStiff || doRestCurv)) {
                 foreach (var lk in bndCs.m_links) {
-                    float denom =
-                        lk.m_weightA * lk.m_weightA * sc.m_particleDatas[lk.m_particleA].m_invMass +
-                        lk.m_weightB * lk.m_weightB * sc.m_particleDatas[lk.m_particleB].m_invMass +
-                        lk.m_weightC * lk.m_weightC * sc.m_particleDatas[lk.m_particleC].m_invMass +
-                        lk.m_weightD * lk.m_weightD * sc.m_particleDatas[lk.m_particleD].m_invMass;
-                    lk.m_bendStiffness = ClothQaRunner.ClothSimRuntime.ScaleBendStiffness(lk.m_bendStiffness, denom, cst, bendScale);
-                    bendsScaled++;
+                    if (doBendStiff) {
+                        float denom =
+                            lk.m_weightA * lk.m_weightA * sc.m_particleDatas[lk.m_particleA].m_invMass +
+                            lk.m_weightB * lk.m_weightB * sc.m_particleDatas[lk.m_particleB].m_invMass +
+                            lk.m_weightC * lk.m_weightC * sc.m_particleDatas[lk.m_particleC].m_invMass +
+                            lk.m_weightD * lk.m_weightD * sc.m_particleDatas[lk.m_particleD].m_invMass;
+                        float effB = bendScale;
+                        if (doAnisoBend) {
+                            var pc = new Vector3(restPos[lk.m_particleC].X, restPos[lk.m_particleC].Y, restPos[lk.m_particleC].Z);
+                            var pd = new Vector3(restPos[lk.m_particleD].X, restPos[lk.m_particleD].Y, restPos[lk.m_particleD].Z);
+                            float hw = ClothQaRunner.ComputeEdgeVertWeight(pc, pd);
+                            effB = bendScale * (bendHorizScale + (bendVertScale - bendHorizScale) * hw);
+                        }
+                        lk.m_bendStiffness = ClothQaRunner.ClothSimRuntime.ScaleBendStiffness(lk.m_bendStiffness, denom, cst, effB);
+                        bendsScaled++;
+                    }
+                    if (doRestCurv) {
+                        lk.m_restCurvature = ClothQaRunner.ClothSimRuntime.ScaleRestCurvature(lk.m_restCurvature, restCurvScale);
+                        restCurvsScaled++;
+                    }
                 }
-            } else if (cs is hclLocalRangeConstraintSet lrCs && MathF.Abs(lrScale - 1.0f) > 1e-6f) {
-                foreach (var lc in lrCs.m_localConstraints) {
-                    lc.m_maximumDistance = ClothQaRunner.ClothSimRuntime.ScaleLocalRangeValue(lc.m_maximumDistance, lrScale);
-                    lc.m_minNormalDistance = ClothQaRunner.ClothSimRuntime.ScaleLocalRangeValue(lc.m_minNormalDistance, lrScale);
-                    lc.m_maxNormalDistance = ClothQaRunner.ClothSimRuntime.ScaleLocalRangeValue(lc.m_maxNormalDistance, lrScale);
-                    lrScaled++;
+            } else if (cs is hclLocalRangeConstraintSet lrCs && (doLrDist || doLrStiff)) {
+                if (doLrStiff) {
+                    lrCs.m_stiffness = ClothQaRunner.ClothSimRuntime.ScaleLrStiffness(lrCs.m_stiffness, lrStiffScale);
+                    lrSetsStiffScaled++;
+                }
+                if (doLrDist) {
+                    foreach (var lc in lrCs.m_localConstraints) {
+                        if (hasV37Lr) {
+                            int pi = lc.m_particleIndex;
+                            var (nMaxD, nMinN, nMaxN) = ClothQaRunner.ClothSimRuntime.ComputeEffectiveLocalRange(
+                                lc.m_maximumDistance, lc.m_minNormalDistance, lc.m_maxNormalDistance,
+                                gBasis.Depth[pi], gBasis.WFront[pi], gBasis.WSide[pi], gBasis.WBack[pi],
+                                lrScale, true,
+                                lrDepthSlope, lrFrontScale, lrSideScale, lrBackScale,
+                                lrMinNDeltaM, lrMaxNDeltaM
+                            );
+                            lc.m_maximumDistance = nMaxD;
+                            lc.m_minNormalDistance = nMinN;
+                            lc.m_maxNormalDistance = nMaxN;
+                        } else {
+                            lc.m_maximumDistance = ClothQaRunner.ClothSimRuntime.ScaleLocalRangeValue(lc.m_maximumDistance, lrScale);
+                            lc.m_minNormalDistance = ClothQaRunner.ClothSimRuntime.ScaleLocalRangeValue(lc.m_minNormalDistance, lrScale);
+                            lc.m_maxNormalDistance = ClothQaRunner.ClothSimRuntime.ScaleLocalRangeValue(lc.m_maxNormalDistance, lrScale);
+                        }
+                        lrScaled++;
+                    }
                 }
             }
         }
         summary["linksScaled"] = linksScaled;
+        summary["compLensScaled"] = compLensScaled;
         summary["stretchesScaled"] = stretchesScaled;
         summary["bendsScaled"] = bendsScaled;
+        summary["restCurvsScaled"] = restCurvsScaled;
         summary["lrScaled"] = lrScaled;
+        summary["lrSetsStiffScaled"] = lrSetsStiffScaled;
+
+        // 4b. Particle radius & friction writeback + Invariant #1 (sync m_maxParticleRadius) [Antigravity]
+        int particleRadiiPatched = 0, particleFricsPatched = 0;
+        bool doRad = MathF.Abs(pRadDeltaM) > 1e-7f;
+        bool doFric = MathF.Abs(fricScale - 1.0f) > 1e-6f;
+        if (doRad || doFric) {
+            float maxR = 0f;
+            for (int i = 0; i < sc.m_particleDatas.Count; i++) {
+                var pd = sc.m_particleDatas[i];
+                if (doRad && pd.m_invMass > 0f) {
+                    pd.m_radius = ClothQaRunner.ClothSimRuntime.ComputeEffectiveParticleRadius(pd.m_radius, pd.m_invMass, pRadDeltaM);
+                    particleRadiiPatched++;
+                }
+                if (doFric && pd.m_invMass > 0f) {
+                    pd.m_friction = ClothQaRunner.ClothSimRuntime.ComputeEffectiveParticleFriction(pd.m_friction, pd.m_invMass, fricScale);
+                    particleFricsPatched++;
+                }
+                if (pd.m_radius > maxR) maxR = pd.m_radius;
+            }
+            if (doRad) {
+                sc.m_maxParticleRadius = maxR;
+            }
+            summary["particleRadiiPatched"] = particleRadiiPatched;
+            summary["particleFricsPatched"] = particleFricsPatched;
+            summary["syncedMaxParticleRadiusMm"] = Math.Round(sc.m_maxParticleRadius * 1000.0, 4);
+        }
 
         if (ov.ColliderPatches != null && ov.ColliderPatches.Count > 0) {
-            var refW = ClothQaRunner.ComputeRefWorldPoses(skel);
             int colsPatched = ClothQaRunner.ApplyColliderPatchesToSimCloth(sc, refW, ov.ColliderPatches);
             summary["collidersPatched"] = colsPatched;
         }
@@ -455,6 +591,13 @@ public static class ClothQaHkxWriter {
             var sco = cdo.m_simClothDatas[0];
             var scn = cdn.m_simClothDatas[0];
             if (cdn.m_name.Equals(resolvedCloth, StringComparison.OrdinalIgnoreCase)) {
+                // Invariant #1 readback assertion: m_maxParticleRadius must match max(particle.m_radius)
+                float maxRCheck = 0f;
+                foreach (var pd in scn.m_particleDatas) if (pd.m_radius > maxRCheck) maxRCheck = pd.m_radius;
+                if (ov.ParticleRadiusDeltaMm.HasValue && MathF.Abs(ov.ParticleRadiusDeltaMm.Value) > 1e-4f &&
+                    MathF.Abs(scn.m_maxParticleRadius - maxRCheck) > 1e-5f) {
+                    throw new Exception($"Readback m_maxParticleRadius sync assertion FAILED for {resolvedCloth}: maxParticleRadius={scn.m_maxParticleRadius:F5} vs max(radius)={maxRCheck:F5}");
+                }
                 if (scn.m_transferMotionEnabled) {
                     int bIdx = (int)scn.m_transferMotionData.m_transformIndex;
                     var opSim = cdn.m_operators.OfType<hclSimulateOperator>().First();

@@ -51,10 +51,22 @@ public static class ClothQaGpuRadar {
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct GpuFrameRadarOut {
-        public int BodyHits, ClothHits;
-        public float BodyAreaCm2, BodyCoarseCm2;
-        public float ClothAreaCm2, ClothCoarseCm2;
-        public float Pad0, Pad1;
+        public int BodyHits, ClothHits, SelfHits, DispCreaseEdges;
+        public int DispDihedralTotal, DispExtStretchCnt, DispEdgeTotal, HitOverflow;
+        public float BodyAreaCm2, BodyCoarseCm2, ClothAreaCm2, ClothCoarseCm2;
+        public float SelfAreaCm2, DispStretchMax, DispZoneMinRatio, PadF0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GpuHitRecord {
+        public int TriIdx;
+        public uint Meta; // (side << 28) | (track << 24) | pairId
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct GpuDispEdge {
+        public int A, B;
+        public float InvRestLen, Pad;
     }
 
     #endregion
@@ -89,11 +101,52 @@ typedef struct __attribute__((aligned(16))) {
 } GridHeader;
 
 typedef struct __attribute__((aligned(16))) {
-    int bodyHits, clothHits;
-    float bodyAreaCm2, bodyCoarseCm2;
-    float clothAreaCm2, clothCoarseCm2;
-    float pad0, pad1;
+    int bodyHits, clothHits, selfHits, dispCreaseEdges;
+    int dispDihedralTotal, dispExtStretchCnt, dispEdgeTotal, hitOverflow;
+    float bodyAreaCm2, bodyCoarseCm2, clothAreaCm2, clothCoarseCm2;
+    float selfAreaCm2, dispStretchMax, dispZoneMinRatio, padF0;
 } FrameRadarOut;
+
+typedef struct {
+    int triIdx;
+    uint meta;
+} HitRecord;
+
+typedef struct __attribute__((aligned(16))) {
+    int a, b, c, d;
+    float restAngleDeg, flipSign, pad0, pad1;
+} DispDihedralEdge;
+
+typedef struct __attribute__((aligned(16))) {
+    int a, b;
+    float invRestLen, pad;
+} DispEdgeItem;
+
+typedef struct __attribute__((aligned(16))) {
+    int a, b, c, zone;
+} DispZoneTri;
+
+typedef struct __attribute__((aligned(16))) {
+    float ax, ay, az, radA;
+    float bx, by, bz, radB;
+} CandColGeom;
+
+inline void quat_to_mat3_r(float4 q, float* m) {
+    float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    float xy = q.x * q.y, wz = q.z * q.w, xz = q.z * q.x;
+    float wy = q.y * q.w, yz = q.y * q.z, wx = q.x * q.w;
+    m[0] = 1.0f - 2.0f * (yy + zz); m[1] = 2.0f * (xy + wz);        m[2] = 2.0f * (xz - wy);
+    m[3] = 2.0f * (xy - wz);        m[4] = 1.0f - 2.0f * (zz + xx); m[5] = 2.0f * (yz + wx);
+    m[6] = 2.0f * (xz + wy);        m[7] = 2.0f * (yz - wx);        m[8] = 1.0f - 2.0f * (yy + xx);
+}
+
+inline float3 rot_m3_xform_r(float3 v, const float* m, float3 t) {
+    return (float3)(
+        ((v.x*m[0] + v.y*m[3]) + v.z*m[6]) + t.x,
+        ((v.x*m[1] + v.y*m[4]) + v.z*m[7]) + t.y,
+        ((v.x*m[2] + v.y*m[5]) + v.z*m[8]) + t.z
+    );
+}
 
 inline float3 m34_xform_pt(float3 v, Mat34 M) {
     return (float3)(
@@ -128,15 +181,18 @@ inline float3 xform_by_sim_tri(__local const float* lSimPos, int numP, int4 st, 
     return ((loc.x * r0 + loc.y * r1) + loc.z * r2) + cen;
 }
 
-// Kernel 2a: Skin active non-exempt OP[3] display vertices into root-removed model space.
+// Kernel 2a: Skin ALL display vertices (OP[3] from lSimPos + OP[5] from precomputed per-frame buffer)
+// into root-removed model space with original FLVER vertex indexing (supports radar, disp_crease, M2 export & M3 depth!).
 // Workgroup layout: wgId = ef * chunkCands + localCid (evalFrame outer for L2 locality in Kernel 2b!)
 __kernel void gpu_op3_skin_disp(
-    int chunkCands, int nEvalFrames, int numP, int nActiveV, int ignoreNormScale, int candOffset,
+    int chunkCands, int nEvalFrames, int numP, int nDispV, int nOp5V, int ignoreNormScale, int candOffset,
     __global const int4* simTris,
     __global const Op3Vert* op3Verts,
-    __global const Mat34* evalInvRoot,     // [nEvalFrames]
+    __global const int* evalToUnionFrame,  // [nEvalFrames] -> union frame index ufr
+    __global const Mat34* unionInvRoot,    // [nUnionFrames]
+    __global const float4* op5FrameVerts,  // [nUnionFrames * max(1, nOp5V)] root-removed model space
     __global const float4* simPosIn,       // [(candOffset + chunkCands) * nEvalFrames * numP]
-    __global float4* dispVertsOut,         // [nEvalFrames * chunkCands * nActiveV] (layout: (ef * chunkCands + localCid) * nActiveV)
+    __global float4* dispVertsOut,         // [nEvalFrames * chunkCands * nDispV]
     __local float* lSimPos                 // [3 * numP]
 ) {
     int wgId = (int)get_group_id(0);
@@ -147,6 +203,7 @@ __kernel void gpu_op3_skin_disp(
 
     int ef = wgId / chunkCands;
     int localCid = wgId - ef * chunkCands;
+    int ufr = evalToUnionFrame[ef];
 
     long simBase = ((long)(candOffset + localCid) * (long)nEvalFrames + (long)ef) * (long)numP;
     for (int i = lid; i < numP; i += wgSize) {
@@ -154,24 +211,28 @@ __kernel void gpu_op3_skin_disp(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    Mat34 invR = evalInvRoot[ef];
-    long dispBase = (long)wgId * (long)nActiveV;
+    Mat34 invR = unionInvRoot[ufr];
+    long dispBase = (long)wgId * (long)nDispV;
+    long op5Base = (long)ufr * (long)(nOp5V > 0 ? nOp5V : 1);
 
-    for (int v = lid; v < nActiveV; v += wgSize) {
+    for (int v = lid; v < nDispV; v += wgSize) {
         Op3Vert mv = op3Verts[v];
-        float3 r;
-        if (mv.t0 < 0) {
-            r = (float3)(mv.l0x, mv.l0y, mv.l0z);
-        } else {
-            r = xform_by_sim_tri(lSimPos, numP, simTris[mv.t0], (float3)(mv.l0x, mv.l0y, mv.l0z), ignoreNormScale) * mv.w0;
+        float3 q;
+        if (mv.t0 >= 0) {
+            float3 r = xform_by_sim_tri(lSimPos, numP, simTris[mv.t0], (float3)(mv.l0x, mv.l0y, mv.l0z), ignoreNormScale) * mv.w0;
             if (mv.w1 > 0.0f) {
                 r += xform_by_sim_tri(lSimPos, numP, simTris[mv.t1], (float3)(mv.l1x, mv.l1y, mv.l1z), ignoreNormScale) * mv.w1;
             }
             if (mv.w2 > 0.0f) {
                 r += xform_by_sim_tri(lSimPos, numP, simTris[mv.t2], (float3)(mv.l2x, mv.l2y, mv.l2z), ignoreNormScale) * mv.w2;
             }
+            q = m34_xform_pt(r, invR);
+        } else if (mv.t0 <= -2 && nOp5V > 0) {
+            int op5Slot = (-mv.t0) - 2;
+            q = op5FrameVerts[op5Base + op5Slot].xyz;
+        } else {
+            q = m34_xform_pt((float3)(mv.l0x, mv.l0y, mv.l0z), invR);
         }
-        float3 q = m34_xform_pt(r, invR);
         dispVertsOut[dispBase + v] = (float4)(q.x, q.y, q.z, 0.0f);
     }
 }
@@ -336,26 +397,103 @@ inline int test_tri_against_grid(
     return 0;
 }
 
-// Kernel 2b: Dual-Track Uniform Grid Radar.
+inline int v3_finite(float3 v) {
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
+}
+
+inline uint test_tri_against_grid_collect(
+    float3 a0, float3 a1, float3 a2,
+    float aMinX, float aMinY, float aMinZ, float aMaxX, float aMaxY, float aMaxZ,
+    GridHeader hdr,
+    __global const int* cellOffsets,
+    __global const int* cellTriIdx,
+    __global const int4* bgTris,
+    __global const float4* bgVerts,
+    long bgVertFrameBase,
+    uint sideCode, uint trackCode, int isBgCloth,
+    int maxHitsPerFrame, long hitBase,
+    __global HitRecord* outHitRecords,
+    __local uint* lHitCnt)
+{
+    if (hdr.triCount <= 0) return 0u;
+    const float qPad = 2e-5f;
+    float qMinX = aMinX - qPad, qMinY = aMinY - qPad, qMinZ = aMinZ - qPad;
+    float qMaxX = aMaxX + qPad, qMaxY = aMaxY + qPad, qMaxZ = aMaxZ + qPad;
+    if (!(qMaxX >= hdr.minX && qMinX <= hdr.maxX && qMaxY >= hdr.minY && qMinY <= hdr.maxY && qMaxZ >= hdr.minZ && qMinZ <= hdr.maxZ)) {
+        return 0u;
+    }
+    int ix0 = clamp((int)floor((qMinX - hdr.minX) * hdr.invCellX), 0, hdr.nx - 1);
+    int ix1 = clamp((int)floor((qMaxX - hdr.minX) * hdr.invCellX), 0, hdr.nx - 1);
+    int iy0 = clamp((int)floor((qMinY - hdr.minY) * hdr.invCellY), 0, hdr.ny - 1);
+    int iy1 = clamp((int)floor((qMaxY - hdr.minY) * hdr.invCellY), 0, hdr.ny - 1);
+    int iz0 = clamp((int)floor((qMinZ - hdr.minZ) * hdr.invCellZ), 0, hdr.nz - 1);
+    int iz1 = clamp((int)floor((qMaxZ - hdr.minZ) * hdr.invCellZ), 0, hdr.nz - 1);
+
+    const float pad = 1e-5f;
+    float pMinX = aMinX - pad, pMinY = aMinY - pad, pMinZ = aMinZ - pad;
+    float pMaxX = aMaxX + pad, pMaxY = aMaxY + pad, pMaxZ = aMaxZ + pad;
+
+    int strideZ = hdr.nx * hdr.ny;
+    int cBase = hdr.cellBaseOffset;
+    uint pairMask = 0u;
+    int last0 = -1, last1 = -1, last2 = -1, last3 = -1;
+
+    for (int iz = iz0; iz <= iz1; iz++) {
+        int zOff = iz * strideZ;
+        for (int iy = iy0; iy <= iy1; iy++) {
+            int yzOff = zOff + iy * hdr.nx;
+            for (int ix = ix0; ix <= ix1; ix++) {
+                int cell = cBase + yzOff + ix;
+                int s = cellOffsets[cell];
+                int e = cellOffsets[cell + 1];
+                for (int k = s; k < e; k++) {
+                    int ti = cellTriIdx[k];
+                    if (ti == last0 || ti == last1 || ti == last2 || ti == last3) continue;
+                    int4 bi = bgTris[ti];
+                    float3 b0 = bgVerts[bgVertFrameBase + bi.x].xyz;
+                    float3 b1 = bgVerts[bgVertFrameBase + bi.y].xyz;
+                    float3 b2 = bgVerts[bgVertFrameBase + bi.z].xyz;
+                    float bMinX = fmin(b0.x, fmin(b1.x, b2.x)) - pad;
+                    float bMaxX = fmax(b0.x, fmax(b1.x, b2.x)) + pad;
+                    if (pMinX > bMaxX || pMaxX < bMinX) continue;
+                    float bMinY = fmin(b0.y, fmin(b1.y, b2.y)) - pad;
+                    float bMaxY = fmax(b0.y, fmax(b1.y, b2.y)) + pad;
+                    if (pMinY > bMaxY || pMaxY < bMinY) continue;
+                    float bMinZ = fmin(b0.z, fmin(b1.z, b2.z)) - pad;
+                    float bMaxZ = fmax(b0.z, fmax(b1.z, b2.z)) + pad;
+                    if (pMinZ > bMaxZ || pMaxZ < bMinZ) continue;
+
+                    if (tri_tri_strict(a0, a1, a2, b0, b1, b2) != 0) {
+                        last3 = last2; last2 = last1; last1 = last0; last0 = ti;
+                        uint pid = isBgCloth != 0 ? (uint)(bi.w & 31) : 0u;
+                        pairMask |= (1u << pid);
+                        uint pos = atomic_inc(&lHitCnt[0]);
+                        if ((int)pos < maxHitsPerFrame) {
+                            HitRecord rec;
+                            rec.triIdx = ti;
+                            rec.meta = (sideCode << 28) | (trackCode << 24) | pid;
+                            outHitRecords[hitBase + (long)pos] = rec;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return pairMask;
+}
+
+// Kernel 2b: Dual-Track Uniform Grid Radar + Optional DispOut Crease/Stretch/Zone + Body Blame + Compact Hit Buffer.
 // 1 WG (128 threads) = 1 (evalFrame, localCid), with evalFrame outer for 64 MB L2 cache sharing!
 __kernel void gpu_radar_grid_wg(
-    int chunkCands, int nEvalFrames, int nActiveV, int nActiveT,
-    int nBodyVerts, int nBgClothVerts, int hasBgCloth,
-    __global const int4* activeTris,          // [nActiveT]
-    __global const float4* dispVertsIn,       // [nEvalFrames * chunkCands * nActiveV]
-    __global const float4* evalPelvis,        // [nEvalFrames]
-    __global const GridHeader* bodyHdrs,      // [nEvalFrames]
-    __global const int* bodyCellOffsets,
-    __global const int* bodyCellTriIdx,
-    __global const int4* bodyTris,
-    __global const float4* bodyVerts,         // [nEvalFrames * nBodyVerts]
-    __global const GridHeader* clothHdrs,     // [nEvalFrames]
-    __global const int* clothCellOffsets,
-    __global const int* clothCellTriIdx,
-    __global const int4* clothTris,
-    __global const float4* clothVerts,        // [nEvalFrames * nBgClothVerts]
-    __global FrameRadarOut* outRadar,         // [nEvalFrames * chunkCands]
-    __local float* lRed                       // [wgSize]
+    /* 0..6   */ int chunkCands, int nEvalFrames, int nDispV, int nActiveT, int nBodyVerts, int nBgClothVerts, int hasBgCloth,
+    /* 7..13  */ int candOffset, int enableDispMetrics, int emitHitIndices, int maxHitsPerFrame, int enableBodyBlame, int nCol, int colCap,
+    /* 14..18 */ int nDispDihedral, int nDispEdges, int nDispZoneTris, __global const int* evalToUnionFrame, __global const int* evalDispMetricFlags,
+    /* 19..21 */ __global const int4* activeTris, __global const float4* dispVertsIn, __global const float4* unionPelvis,
+    /* 22..26 */ __global const GridHeader* bodyHdrs, __global const int* bodyCellOffsets, __global const int* bodyCellTriIdx, __global const int4* bodyTris, __global const float4* bodyVerts,
+    /* 27..31 */ __global const GridHeader* clothHdrs, __global const int* clothCellOffsets, __global const int* clothCellTriIdx, __global const int4* clothTris, __global const float4* clothVerts,
+    /* 32..35 */ __global const DispDihedralEdge* dispDihedralEdges, __global const DispEdgeItem* dispVisualEdges, __global const DispZoneTri* dispZoneTris, __global const float* dispZoneRestArea,
+    /* 36..41 */ __global const CandColGeom* candColGeom, __global const int* colEnabled, __global const float4* unionColGoalPos, __global const float4* unionColGoalRot, __global const Mat34* unionInvRoot, __global uint* outCandColBodyBlame,
+    /* 42..45 */ __global HitRecord* outHitRecords, __global uint* outHitCounts, __global FrameRadarOut* outRadar, __local float* lmem
 ) {
     int wgId = (int)get_group_id(0);
     int lid = (int)get_local_id(0);
@@ -364,18 +502,61 @@ __kernel void gpu_radar_grid_wg(
     if (wgId >= totalCF) return;
 
     int ef = wgId / chunkCands;
-    long dispBase = (long)wgId * (long)nActiveV;
-    float3 pelvis = evalPelvis[ef].xyz;
+    int localCid = wgId - ef * chunkCands;
+    int globalCid = candOffset + localCid;
+    int ufr = evalToUnionFrame[ef];
+    int mFlags = evalDispMetricFlags[ef];
+    int runDispM = (enableDispMetrics != 0 && (mFlags & 1) != 0) ? 1 : 0;
+    int isNonIdle = (mFlags & 2) != 0 ? 1 : 0;
+    int stepW = (mFlags >> 16);
+    if (stepW <= 0) stepW = 1;
 
-    GridHeader bHdr = bodyHdrs[ef];
-    long bodyVBase = (long)ef * (long)nBodyVerts;
+    // Partition tiny __local buffer (~1.5 KB)
+    __local float* lRed = lmem;
+    __local float* lColA = lRed + wgSize;
+    __local float* lColB = lColA + 3 * colCap;
+    __local float* lColRadA = lColB + 3 * colCap;
+    __local float* lColRadB = lColRadA + colCap;
+    __local uint* lHitCnt = (__local uint*)(lColRadB + colCap);
+
+    if (lid == 0) { lHitCnt[0] = 0u; }
+
+    int doBlame = (enableBodyBlame != 0 && isNonIdle != 0 && nCol > 0) ? 1 : 0;
+    if (doBlame != 0) {
+        Mat34 invR = unionInvRoot[ufr];
+        long cBase = (long)ufr * (long)colCap;
+        long gBase = (long)globalCid * (long)colCap;
+        for (int ci = lid; ci < nCol; ci += wgSize) {
+            CandColGeom cg = candColGeom[gBase + ci];
+            float3 gPos = unionColGoalPos[cBase + ci].xyz;
+            float4 gRot = unionColGoalRot[cBase + ci];
+            float rm[9];
+            quat_to_mat3_r(gRot, rm);
+            float3 wA = rot_m3_xform_r((float3)(cg.ax, cg.ay, cg.az), rm, gPos);
+            float3 wB = rot_m3_xform_r((float3)(cg.bx, cg.by, cg.bz), rm, gPos);
+            float3 mA = m34_xform_pt(wA, invR);
+            float3 mB = m34_xform_pt(wB, invR);
+            st3_loc(lColA, ci, colCap, mA);
+            st3_loc(lColB, ci, colCap, mB);
+            lColRadA[ci] = cg.radA;
+            lColRadB[ci] = cg.radB;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    long dispBase = (long)wgId * (long)nDispV;
+    float3 pelvis = unionPelvis[ufr].xyz;
+
+    GridHeader bHdr = bodyHdrs[ufr];
+    long bodyVBase = (long)ufr * (long)nBodyVerts;
     GridHeader cHdr;
     long clothVBase = 0;
     if (hasBgCloth != 0) {
-        cHdr = clothHdrs[ef];
-        clothVBase = (long)ef * (long)nBgClothVerts;
+        cHdr = clothHdrs[ufr];
+        clothVBase = (long)ufr * (long)nBgClothVerts;
     }
 
+    long hitBase = (long)wgId * (long)maxHitsPerFrame;
     int tBHits = 0, tCHits = 0;
     float tBArea = 0.0f, tBCoarse = 0.0f;
     float tCArea = 0.0f, tCCoarse = 0.0f;
@@ -393,15 +574,52 @@ __kernel void gpu_radar_grid_wg(
         float aMinZ = fmin(a0.z, fmin(a1.z, a2.z));
         float aMaxZ = fmax(a0.z, fmax(a1.z, a2.z));
 
-        int hitB = test_tri_against_grid(
-            a0, a1, a2, aMinX, aMinY, aMinZ, aMaxX, aMaxY, aMaxZ,
-            bHdr, bodyCellOffsets, bodyCellTriIdx, bodyTris, bodyVerts, bodyVBase);
-
+        int hitB = 0;
         int hitC = 0;
-        if (hasBgCloth != 0 && cHdr.triCount > 0) {
-            hitC = test_tri_against_grid(
+        if (emitHitIndices != 0) {
+            uint bMask = test_tri_against_grid_collect(
                 a0, a1, a2, aMinX, aMinY, aMinZ, aMaxX, aMaxY, aMaxZ,
-                cHdr, clothCellOffsets, clothCellTriIdx, clothTris, clothVerts, clothVBase);
+                bHdr, bodyCellOffsets, bodyCellTriIdx, bodyTris, bodyVerts, bodyVBase,
+                1u, 0u, 0, maxHitsPerFrame, hitBase, outHitRecords, lHitCnt);
+            if (bMask != 0u) {
+                hitB = 1;
+                uint pos = atomic_inc(&lHitCnt[0]);
+                if ((int)pos < maxHitsPerFrame) {
+                    HitRecord rec;
+                    rec.triIdx = ai.w;
+                    rec.meta = (0u << 28) | (0u << 24) | 0u;
+                    outHitRecords[hitBase + (long)pos] = rec;
+                }
+            }
+            if (hasBgCloth != 0 && cHdr.triCount > 0) {
+                uint cMask = test_tri_against_grid_collect(
+                    a0, a1, a2, aMinX, aMinY, aMinZ, aMaxX, aMaxY, aMaxZ,
+                    cHdr, clothCellOffsets, clothCellTriIdx, clothTris, clothVerts, clothVBase,
+                    2u, 1u, 1, maxHitsPerFrame, hitBase, outHitRecords, lHitCnt);
+                if (cMask != 0u) {
+                    hitC = 1;
+                    for (uint pid = 1u; pid < 32u; pid++) {
+                        if ((cMask & (1u << pid)) != 0u) {
+                            uint pos = atomic_inc(&lHitCnt[0]);
+                            if ((int)pos < maxHitsPerFrame) {
+                                HitRecord rec;
+                                rec.triIdx = ai.w;
+                                rec.meta = (0u << 28) | (1u << 24) | pid;
+                                outHitRecords[hitBase + (long)pos] = rec;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            hitB = test_tri_against_grid(
+                a0, a1, a2, aMinX, aMinY, aMinZ, aMaxX, aMaxY, aMaxZ,
+                bHdr, bodyCellOffsets, bodyCellTriIdx, bodyTris, bodyVerts, bodyVBase);
+            if (hasBgCloth != 0 && cHdr.triCount > 0) {
+                hitC = test_tri_against_grid(
+                    a0, a1, a2, aMinX, aMinY, aMinZ, aMaxX, aMaxY, aMaxZ,
+                    cHdr, clothCellOffsets, clothCellTriIdx, clothTris, clothVerts, clothVBase);
+            }
         }
 
         if (hitB != 0 || hitC != 0) {
@@ -415,6 +633,27 @@ __kernel void gpu_radar_grid_wg(
                 tBHits++;
                 tBArea += areaCm2;
                 tBCoarse += areaCm2 * cw;
+                if (doBlame != 0) {
+                    int nearCi = -1;
+                    float bestSd = 1e9f;
+                    for (int ci = 0; ci < nCol; ci++) {
+                        if (colEnabled[ci] == 0) continue;
+                        float3 ca = ld3_loc(lColA, ci, colCap);
+                        float3 cb = ld3_loc(lColB, ci, colCap);
+                        float3 ab = cb - ca;
+                        float l2 = dot(ab, ab);
+                        float tt = l2 > 1e-8f ? clamp(dot(cen - ca, ab) / l2, 0.0f, 1.0f) : 0.0f;
+                        float3 clPt = ca + ab * tt;
+                        float r = lColRadA[ci] + (lColRadB[ci] - lColRadA[ci]) * tt;
+                        float sd = length(cen - clPt) - r;
+                        if (sd < bestSd) { bestSd = sd; nearCi = ci; }
+                    }
+                    if (nearCi >= 0 && isfinite(areaCm2) && areaCm2 > 0.0f) {
+                        float scaled = fmin(areaCm2 * (float)stepW * 100.0f, 1.0e7f);
+                        uint addQ = (uint)(scaled + 0.5f);
+                        if (addQ > 0u) atomic_add(&outCandColBodyBlame[(long)globalCid * (long)colCap + (long)nearCi], addQ);
+                    }
+                }
             }
             if (hitC != 0) {
                 tCHits++;
@@ -424,7 +663,67 @@ __kernel void gpu_radar_grid_wg(
         }
     }
 
-    // 6-way workgroup reduction (no global atomics!)
+    // Optional render-mesh DispOut hard crease, extreme stretch & zone area retention (exact CPU parity!)
+    int tDispCr = 0, tDispDehTot = 0, tDispExtStr = 0, tDispEdgeTot = 0;
+    float tDispStrMax = 1.0f;
+    float dispZoneMin = 10.0f;
+
+    if (runDispM != 0) {
+        for (int di = lid; di < nDispDihedral; di += wgSize) {
+            DispDihedralEdge de = dispDihedralEdges[di];
+            float3 pA = dispVertsIn[dispBase + de.a].xyz;
+            float3 pB = dispVertsIn[dispBase + de.b].xyz;
+            float3 pC = dispVertsIn[dispBase + de.c].xyz;
+            float3 pD = dispVertsIn[dispBase + de.d].xyz;
+            float3 n1 = cross(pB - pA, pC - pA);
+            float3 n2 = cross(pA - pB, pD - pB);
+            float l1 = length(n1), l2 = length(n2);
+            if (l1 < 1e-7f || l2 < 1e-7f) continue;
+            float dotv = clamp((dot(n1, n2) / (l1 * l2)) * de.flipSign, -1.0f, 1.0f);
+            float deg = acos(dotv) * 57.2957795f;
+            float delta = fabs(deg - de.restAngleDeg);
+            tDispDehTot++;
+            if ((deg > 115.0f && delta > 55.0f) || (deg > 140.0f && delta > 30.0f)) {
+                tDispCr++;
+            }
+        }
+        for (int ei = lid; ei < nDispEdges; ei += wgSize) {
+            DispEdgeItem de = dispVisualEdges[ei];
+            float3 pA = dispVertsIn[dispBase + de.a].xyz;
+            float3 pB = dispVertsIn[dispBase + de.b].xyz;
+            float ratio = length(pA - pB) * de.invRestLen;
+            tDispEdgeTot++;
+            if (ratio > tDispStrMax) tDispStrMax = ratio;
+            if (ratio > 1.80f) tDispExtStr++;
+        }
+        if (nDispZoneTris > 0) {
+            float za0 = 0.0f, za1 = 0.0f, za2 = 0.0f, za3 = 0.0f;
+            for (int ti = lid; ti < nDispZoneTris; ti += wgSize) {
+                DispZoneTri zt = dispZoneTris[ti];
+                float3 pA = dispVertsIn[dispBase + zt.a].xyz;
+                float3 pB = dispVertsIn[dispBase + zt.b].xyz;
+                float3 pC = dispVertsIn[dispBase + zt.c].xyz;
+                float ar = 0.5f * length(cross(pB - pA, pC - pA));
+                if (zt.zone == 0) za0 += ar;
+                else if (zt.zone == 1) za1 += ar;
+                else if (zt.zone == 2) za2 += ar;
+                else za3 += ar;
+            }
+            float zLoc[4] = { za0, za1, za2, za3 };
+            for (int z = 0; z < 4; z++) {
+                float ra = dispZoneRestArea[z];
+                if (ra <= 1e-6f) continue;
+                lRed[lid] = zLoc[z];
+                barrier(CLK_LOCAL_MEM_FENCE);
+                for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+                float zr = lRed[0] / ra;
+                if (zr < dispZoneMin) dispZoneMin = zr;
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+    }
+
+    // Workgroup reductions
     float rBH, rBA, rBC, rCH, rCA, rCC;
     lRed[lid] = (float)tBHits; barrier(CLK_LOCAL_MEM_FENCE);
     for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
@@ -448,19 +747,326 @@ __kernel void gpu_radar_grid_wg(
 
     lRed[lid] = tCCoarse; barrier(CLK_LOCAL_MEM_FENCE);
     for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
-    rCC = lRed[0];
+    rCC = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    float rDCr = 0.0f, rDDeh = 0.0f, rDExt = 0.0f, rDEdg = 0.0f, rDStrMax = 1.0f;
+    if (runDispM != 0) {
+        lRed[lid] = (float)tDispCr; barrier(CLK_LOCAL_MEM_FENCE);
+        for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+        rDCr = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+        lRed[lid] = (float)tDispDehTot; barrier(CLK_LOCAL_MEM_FENCE);
+        for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+        rDDeh = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+        lRed[lid] = (float)tDispExtStr; barrier(CLK_LOCAL_MEM_FENCE);
+        for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+        rDExt = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+        lRed[lid] = (float)tDispEdgeTot; barrier(CLK_LOCAL_MEM_FENCE);
+        for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+        rDEdg = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+        lRed[lid] = tDispStrMax; barrier(CLK_LOCAL_MEM_FENCE);
+        for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+        rDStrMax = lRed[0];
+    }
 
     if (lid == 0) {
+        uint cnt = lHitCnt[0];
+        int hitOvf = (emitHitIndices != 0 && cnt > (uint)maxHitsPerFrame) ? 1 : 0;
         FrameRadarOut o;
         o.bodyHits = (int)(rBH + 0.5f);
         o.clothHits = (int)(rCH + 0.5f);
+        o.selfHits = 0;
+        o.dispCreaseEdges = (int)(rDCr + 0.5f);
+        o.dispDihedralTotal = (int)(rDDeh + 0.5f);
+        o.dispExtStretchCnt = (int)(rDExt + 0.5f);
+        o.dispEdgeTotal = (int)(rDEdg + 0.5f);
+        o.hitOverflow = hitOvf;
         o.bodyAreaCm2 = rBA;
         o.bodyCoarseCm2 = rBC;
         o.clothAreaCm2 = rCA;
         o.clothCoarseCm2 = rCC;
-        o.pad0 = 0.0f;
-        o.pad1 = 0.0f;
+        o.selfAreaCm2 = 0.0f;
+        o.dispStretchMax = rDStrMax;
+        o.dispZoneMinRatio = (runDispM != 0 && dispZoneMin < 9.0f) ? dispZoneMin : -1.0f;
+        o.padF0 = 0.0f;
         outRadar[wgId] = o;
+        if (emitHitIndices != 0) {
+            outHitCounts[wgId] = (int)cnt < maxHitsPerFrame ? cnt : (uint)maxHitsPerFrame;
+        }
+    }
+}
+
+// Kernel 2c: Track C Same-Domain Cloth Self-Intersection (v3.8).
+// Uses single-array 16x16x16 (4096-cell) in-place CSR grid in __local (~18 KB total!) + chunked VRAM scratch.
+// Skips any pair sharing a bind-pose welded vertex (0.5mm tolerance, zero UV-seam false positives). [Antigravity]
+__kernel void gpu_self_radar_wg(
+    int subStart, int subCount, int nDispV, int nActiveT, int maxEntriesPerSlot,
+    __global const int4* activeTris,
+    __global const int4* activeTriWelds,
+    __global const float4* dispVertsIn,
+    __global int* selfScratchTriIdx,
+    __global FrameRadarOut* outRadar,
+    __local int* lmem
+) {
+    int slot = (int)get_group_id(0);
+    if (slot >= subCount) return;
+    int wgId = subStart + slot;
+    int lid = (int)get_local_id(0);
+    int wgSize = (int)get_local_size(0);
+    if (nActiveT < 2) return;
+
+    // Partition __local (~18.0 KB total, works for lws=64 or 128!)
+    __local int* lCellOff = lmem;                  // [4097] = 16,388 B
+    __local int* lBigTris = lCellOff + 4097;       // [256]  = 1,024 B
+    __local float* lRed = (__local float*)(lBigTris + 256); // [wgSize] = 512 B
+    __local int* lMeta = (__local int*)(lRed + wgSize);     // [16] = 64 B ([0]=bigCnt, [1]=overflow, [2..7]=bounds bits)
+
+    long dispBase = (long)wgId * (long)nDispV;
+
+    // 1. Compute tight AABB of all active triangles
+    float mnX = 1e9f, mnY = 1e9f, mnZ = 1e9f;
+    float mxX = -1e9f, mxY = -1e9f, mxZ = -1e9f;
+    for (int t = lid; t < nActiveT; t += wgSize) {
+        int4 ai = activeTris[t];
+        float3 p0 = dispVertsIn[dispBase + ai.x].xyz;
+        float3 p1 = dispVertsIn[dispBase + ai.y].xyz;
+        float3 p2 = dispVertsIn[dispBase + ai.z].xyz;
+        if (!v3_finite(p0) || !v3_finite(p1) || !v3_finite(p2)) continue;
+        mnX = fmin(mnX, fmin(p0.x, fmin(p1.x, p2.x)));
+        mxX = fmax(mxX, fmax(p0.x, fmax(p1.x, p2.x)));
+        mnY = fmin(mnY, fmin(p0.y, fmin(p1.y, p2.y)));
+        mxY = fmax(mxY, fmax(p0.y, fmax(p1.y, p2.y)));
+        mnZ = fmin(mnZ, fmin(p0.z, fmin(p1.z, p2.z)));
+        mxZ = fmax(mxZ, fmax(p0.z, fmax(p1.z, p2.z)));
+    }
+
+    float gMinX, gMinY, gMinZ, gMaxX, gMaxY, gMaxZ;
+    lRed[lid] = mnX; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmin(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    gMinX = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = mnY; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmin(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    gMinY = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = mnZ; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmin(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    gMinZ = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = mxX; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    gMaxX = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = mxY; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    gMaxY = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = mxZ; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] = fmax(lRed[lid], lRed[lid + off]); barrier(CLK_LOCAL_MEM_FENCE); }
+    gMaxZ = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (gMinX > gMaxX) return;
+    const float gPad = 2e-5f;
+    gMinX -= gPad; gMinY -= gPad; gMinZ -= gPad;
+    gMaxX += gPad; gMaxY += gPad; gMaxZ += gPad;
+    float invCX = 16.0f / fmax(1e-3f, gMaxX - gMinX);
+    float invCY = 16.0f / fmax(1e-3f, gMaxY - gMinY);
+    float invCZ = 16.0f / fmax(1e-3f, gMaxZ - gMinZ);
+
+    // 2. Zero 4096 cell counts
+    for (int c = lid; c < 4097; c += wgSize) lCellOff[c] = 0;
+    if (lid == 0) { lMeta[0] = 0; lMeta[1] = 0; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 3. Count cell occupancy per active triangle (overflow huge triangles into lBigTris)
+    const float pad = 1e-5f;
+    for (int t = lid; t < nActiveT; t += wgSize) {
+        int4 ai = activeTris[t];
+        float3 p0 = dispVertsIn[dispBase + ai.x].xyz;
+        float3 p1 = dispVertsIn[dispBase + ai.y].xyz;
+        float3 p2 = dispVertsIn[dispBase + ai.z].xyz;
+        if (!v3_finite(p0) || !v3_finite(p1) || !v3_finite(p2)) continue;
+        int ix0 = clamp((int)floor((fmin(p0.x, fmin(p1.x, p2.x)) - pad - gMinX) * invCX), 0, 15);
+        int ix1 = clamp((int)floor((fmax(p0.x, fmax(p1.x, p2.x)) + pad - gMinX) * invCX), 0, 15);
+        int iy0 = clamp((int)floor((fmin(p0.y, fmin(p1.y, p2.y)) - pad - gMinY) * invCY), 0, 15);
+        int iy1 = clamp((int)floor((fmax(p0.y, fmax(p1.y, p2.y)) + pad - gMinY) * invCY), 0, 15);
+        int iz0 = clamp((int)floor((fmin(p0.z, fmin(p1.z, p2.z)) - pad - gMinZ) * invCZ), 0, 15);
+        int iz1 = clamp((int)floor((fmax(p0.z, fmax(p1.z, p2.z)) + pad - gMinZ) * invCZ), 0, 15);
+        int span = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1);
+        if (span <= 27) {
+            for (int iz = iz0; iz <= iz1; iz++) {
+                int zOff = iz << 8;
+                for (int iy = iy0; iy <= iy1; iy++) {
+                    int yzOff = zOff + (iy << 4);
+                    for (int ix = ix0; ix <= ix1; ix++) {
+                        atomic_inc(&lCellOff[yzOff + ix]);
+                    }
+                }
+            }
+        } else {
+            int bp = atomic_inc(&lMeta[0]);
+            if (bp < 256) lBigTris[bp] = t;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 4. Parallel block prefix sum on lCellOff[0..4095] -> inclusive ends, save totalE at lCellOff[4096]
+    int elemsPerT = 4096 / wgSize;
+    int bStart = lid * elemsPerT;
+    int bSum = 0;
+    for (int i = 0; i < elemsPerT; i++) {
+        bSum += lCellOff[bStart + i];
+        lCellOff[bStart + i] = bSum;
+    }
+    ((__local int*)lRed)[lid] = bSum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0) {
+        int acc = 0;
+        for (int i = 0; i < wgSize; i++) {
+            int v = ((__local int*)lRed)[i];
+            ((__local int*)lRed)[i] = acc;
+            acc += v;
+        }
+        lCellOff[4096] = acc;
+        if (acc > maxEntriesPerSlot) lMeta[1] = 1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int blockOff = ((__local int*)lRed)[lid];
+    for (int i = 0; i < elemsPerT; i++) lCellOff[bStart + i] += blockOff;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int overflow = lMeta[1];
+    int bigCnt = min(lMeta[0], 256);
+    long scratchBase = (long)slot * (long)maxEntriesPerSlot;
+
+    // 5. In-place atomic_dec scatter -> lCellOff[c]..lCellOff[c+1] becomes exact CSR slice!
+    if (overflow == 0) {
+        for (int t = lid; t < nActiveT; t += wgSize) {
+            int4 ai = activeTris[t];
+            float3 p0 = dispVertsIn[dispBase + ai.x].xyz;
+            float3 p1 = dispVertsIn[dispBase + ai.y].xyz;
+            float3 p2 = dispVertsIn[dispBase + ai.z].xyz;
+            if (!v3_finite(p0) || !v3_finite(p1) || !v3_finite(p2)) continue;
+            int ix0 = clamp((int)floor((fmin(p0.x, fmin(p1.x, p2.x)) - pad - gMinX) * invCX), 0, 15);
+            int ix1 = clamp((int)floor((fmax(p0.x, fmax(p1.x, p2.x)) + pad - gMinX) * invCX), 0, 15);
+            int iy0 = clamp((int)floor((fmin(p0.y, fmin(p1.y, p2.y)) - pad - gMinY) * invCY), 0, 15);
+            int iy1 = clamp((int)floor((fmax(p0.y, fmax(p1.y, p2.y)) + pad - gMinY) * invCY), 0, 15);
+            int iz0 = clamp((int)floor((fmin(p0.z, fmin(p1.z, p2.z)) - pad - gMinZ) * invCZ), 0, 15);
+            int iz1 = clamp((int)floor((fmax(p0.z, fmax(p1.z, p2.z)) + pad - gMinZ) * invCZ), 0, 15);
+            int span = (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1);
+            if (span <= 27) {
+                for (int iz = iz0; iz <= iz1; iz++) {
+                    int zOff = iz << 8;
+                    for (int iy = iy0; iy <= iy1; iy++) {
+                        int yzOff = zOff + (iy << 4);
+                        for (int ix = ix0; ix <= ix1; ix++) {
+                            int pos = atomic_dec(&lCellOff[yzOff + ix]) - 1;
+                            selfScratchTriIdx[scratchBase + (long)pos] = t;
+                        }
+                    }
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    }
+
+    // 6. Query every active triangle against non-adjacent triangles in overlapping cells + lBigTris
+    int tSHits = 0;
+    float tSArea = 0.0f;
+    for (int tA = lid; tA < nActiveT; tA += wgSize) {
+        int4 ai = activeTris[tA];
+        float3 a0 = dispVertsIn[dispBase + ai.x].xyz;
+        float3 a1 = dispVertsIn[dispBase + ai.y].xyz;
+        float3 a2 = dispVertsIn[dispBase + ai.z].xyz;
+        if (!v3_finite(a0) || !v3_finite(a1) || !v3_finite(a2)) continue;
+
+        float aMinX = fmin(a0.x, fmin(a1.x, a2.x)) - pad;
+        float aMaxX = fmax(a0.x, fmax(a1.x, a2.x)) + pad;
+        float aMinY = fmin(a0.y, fmin(a1.y, a2.y)) - pad;
+        float aMaxY = fmax(a0.y, fmax(a1.y, a2.y)) + pad;
+        float aMinZ = fmin(a0.z, fmin(a1.z, a2.z)) - pad;
+        float aMaxZ = fmax(a0.z, fmax(a1.z, a2.z)) + pad;
+        int4 wa = activeTriWelds[tA];
+
+        int hit = 0;
+        for (int bi = 0; bi < bigCnt; bi++) {
+            int tB = lBigTris[bi];
+            if (tB == tA) continue;
+            int4 wb = activeTriWelds[tB];
+            if (wa.x == wb.x || wa.x == wb.y || wa.x == wb.z ||
+                wa.y == wb.x || wa.y == wb.y || wa.y == wb.z ||
+                wa.z == wb.x || wa.z == wb.y || wa.z == wb.z) continue;
+            int4 biT = activeTris[tB];
+            float3 b0 = dispVertsIn[dispBase + biT.x].xyz;
+            float3 b1 = dispVertsIn[dispBase + biT.y].xyz;
+            float3 b2 = dispVertsIn[dispBase + biT.z].xyz;
+            if (aMinX > fmax(b0.x, fmax(b1.x, b2.x)) + pad || aMaxX < fmin(b0.x, fmin(b1.x, b2.x)) - pad) continue;
+            if (aMinY > fmax(b0.y, fmax(b1.y, b2.y)) + pad || aMaxY < fmin(b0.y, fmin(b1.y, b2.y)) - pad) continue;
+            if (aMinZ > fmax(b0.z, fmax(b1.z, b2.z)) + pad || aMaxZ < fmin(b0.z, fmin(b1.z, b2.z)) - pad) continue;
+            if (tri_tri_strict(a0, a1, a2, b0, b1, b2) != 0) { hit = 1; break; }
+        }
+
+        if (hit == 0 && overflow == 0) {
+            int ix0 = clamp((int)floor((aMinX - gMinX) * invCX), 0, 15);
+            int ix1 = clamp((int)floor((aMaxX - gMinX) * invCX), 0, 15);
+            int iy0 = clamp((int)floor((aMinY - gMinY) * invCY), 0, 15);
+            int iy1 = clamp((int)floor((aMaxY - gMinY) * invCY), 0, 15);
+            int iz0 = clamp((int)floor((aMinZ - gMinZ) * invCZ), 0, 15);
+            int iz1 = clamp((int)floor((aMaxZ - gMinZ) * invCZ), 0, 15);
+            for (int iz = iz0; iz <= iz1 && hit == 0; iz++) {
+                int zOff = iz << 8;
+                for (int iy = iy0; iy <= iy1 && hit == 0; iy++) {
+                    int yzOff = zOff + (iy << 4);
+                    for (int ix = ix0; ix <= ix1 && hit == 0; ix++) {
+                        int cell = yzOff + ix;
+                        int s = lCellOff[cell];
+                        int e = lCellOff[cell + 1];
+                        for (int k = s; k < e; k++) {
+                            int tB = selfScratchTriIdx[scratchBase + (long)k];
+                            if (tB == tA) continue;
+                            int4 wb = activeTriWelds[tB];
+                            if (wa.x == wb.x || wa.x == wb.y || wa.x == wb.z ||
+                                wa.y == wb.x || wa.y == wb.y || wa.y == wb.z ||
+                                wa.z == wb.x || wa.z == wb.y || wa.z == wb.z) continue;
+                            int4 biT = activeTris[tB];
+                            float3 b0 = dispVertsIn[dispBase + biT.x].xyz;
+                            float3 b1 = dispVertsIn[dispBase + biT.y].xyz;
+                            float3 b2 = dispVertsIn[dispBase + biT.z].xyz;
+                            if (aMinX > fmax(b0.x, fmax(b1.x, b2.x)) + pad || aMaxX < fmin(b0.x, fmin(b1.x, b2.x)) - pad) continue;
+                            if (aMinY > fmax(b0.y, fmax(b1.y, b2.y)) + pad || aMaxY < fmin(b0.y, fmin(b1.y, b2.y)) - pad) continue;
+                            if (aMinZ > fmax(b0.z, fmax(b1.z, b2.z)) + pad || aMaxZ < fmin(b0.z, fmin(b1.z, b2.z)) - pad) continue;
+                            if (tri_tri_strict(a0, a1, a2, b0, b1, b2) != 0) { hit = 1; break; }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (hit != 0) {
+            tSHits++;
+            float3 cr = cross(a1 - a0, a2 - a0);
+            tSArea += 0.5f * sqrt((cr.x*cr.x + cr.y*cr.y) + cr.z*cr.z) * 1e4f;
+        }
+    }
+
+    lRed[lid] = (float)tSHits; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    float rSH = lRed[0]; barrier(CLK_LOCAL_MEM_FENCE);
+
+    lRed[lid] = tSArea; barrier(CLK_LOCAL_MEM_FENCE);
+    for (int off = wgSize >> 1; off > 0; off >>= 1) { if (lid < off) lRed[lid] += lRed[lid + off]; barrier(CLK_LOCAL_MEM_FENCE); }
+    float rSA = lRed[0];
+
+    if (lid == 0) {
+        outRadar[wgId].selfHits = (int)(rSH + 0.5f);
+        outRadar[wgId].selfAreaCm2 = rSA;
+        int selfOvfBits = (overflow != 0 ? 2 : 0) | (lMeta[0] > 256 ? 4 : 0);
+        if (selfOvfBits != 0) {
+            outRadar[wgId].hitOverflow |= selfOvfBits;
+        }
     }
 }
 ";
@@ -509,6 +1115,9 @@ __kernel void gpu_radar_grid_wg(
         public int[] CellOffsets;
         public int[] CellTriIdx;
         public GpuInt4[] UniqueTris;
+        public int[] UniqueTriOrigMesh;   // [TotalTrisUnique] original FLVER mesh index (for qa_hits_v2.bin export) [Antigravity]
+        public int[] UniqueTriOrigLocal;  // [TotalTrisUnique] original local tri index [Antigravity]
+        public int[] UniqueTriPairId;     // [TotalTrisUnique] 0 for Body, 1..N for BgCloth [Antigravity]
         public ClothQaGpuBatch.GpuFloat4[] EvalVerts; // [nEvalFrames * NumVertsPerFrame]
 
         public IntPtr BufHeaders, BufCellOffsets, BufCellTriIdx, BufUniqueTris, BufEvalVerts;
@@ -537,23 +1146,39 @@ __kernel void gpu_radar_grid_wg(
     }
 
     internal sealed class GpuRadarHostPack : IDisposable {
-        public int NumP, NActiveV, NActiveT, NEvalFrames, IgnoreNormScale;
-        public int[] ActiveVertOrigIdx; // maps compact active v -> original FLVER disp vert idx
+        public int NumP, NDispV, NActiveV, NActiveT, NOp5V, NEvalFrames, IgnoreNormScale;
+        public int TargetMeshIdx;
+        public string TargetClothName = "";
+        public int[] BgClothMeshIndices = Array.Empty<int>();
+        public string[] BgClothNames = Array.Empty<string>();
+        public int[] ActiveVertOrigIdx; // identity [0..NDispV-1] for backward compat with RunRadarBench
         public int[] EvalGlobalFrames;  // [NEvalFrames] -> global frame idx
-        public int[] EvalStepWeights;   // [NEvalFrames] -> stride weight (matches ClothQaBatchEval)
+        public int[] EvalStepWeights;   // [NEvalFrames] -> stride weight
         public int[] EvalClipIdx;       // [NEvalFrames] -> clip idx
+        public int[] DefaultEvalToUnion; // [NEvalFrames] -> [0..NEvalFrames-1]
+        public int[] DefaultDispMetricFlags; // [NEvalFrames]
 
         public GpuInt4[] SimTris;
         public GpuOp3Vert[] Op3Verts;
-        public GpuInt4[] ActiveTris;
+        public ClothQaGpuBatch.GpuFloat4[] Op5FrameVerts; // [NEvalFrames * max(1, NOp5V)]
+        public GpuInt4[] ActiveTris;      // (a, b, c, origTriIdx)
+        public GpuInt4[] ActiveTriWelds;  // (weldA, weldB, weldC, 0) for Track C self-intersection [Antigravity]
         public ClothQaGpuBatch.GpuMat34[] EvalInvRoot;
         public ClothQaGpuBatch.GpuFloat4[] EvalPelvis;
+
+        public ClothQaStructureAudit.SimDihedralEdge[] DispDihedralEdges;
+        public GpuDispEdge[] DispVisualEdges;
+        public ClothQaStructureAudit.SimZoneTri[] DispZoneTris;
+        public float[] DispZoneRestArea;
+        public int NDispDihedral, NDispEdges, NDispZoneTris;
 
         public TrackGridPack BodyTrack;
         public TrackGridPack ClothTrack;
         public bool HasBgCloth;
 
-        public IntPtr BufSimTris, BufOp3Verts, BufActiveTris, BufEvalInvRoot, BufEvalPelvis;
+        public IntPtr BufSimTris, BufOp3Verts, BufOp5FrameVerts, BufActiveTris, BufActiveTriWelds, BufEvalInvRoot, BufEvalPelvis;
+        public IntPtr BufDefaultEvalToUnion, BufDefaultDispMetricFlags;
+        public IntPtr BufDispDihedralEdges, BufDispVisualEdges, BufDispZoneTris, BufDispZoneRestArea;
         public long BuildGridMs, UploadMs;
         public double TotalUploadMB;
 
@@ -562,32 +1187,46 @@ __kernel void gpu_radar_grid_wg(
             ulong ro = ClothQaGpuBatch.Cl.MEM_READ_ONLY;
             BufSimTris = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, SimTris);
             BufOp3Verts = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, Op3Verts);
+            BufOp5FrameVerts = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, Op5FrameVerts);
             BufActiveTris = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, ActiveTris);
+            BufActiveTriWelds = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, ActiveTriWelds);
             BufEvalInvRoot = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, EvalInvRoot);
             BufEvalPelvis = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, EvalPelvis);
+            BufDefaultEvalToUnion = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, DefaultEvalToUnion);
+            BufDefaultDispMetricFlags = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, DefaultDispMetricFlags);
+            BufDispDihedralEdges = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, DispDihedralEdges);
+            BufDispVisualEdges = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, DispVisualEdges);
+            BufDispZoneTris = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, DispZoneTris);
+            BufDispZoneRestArea = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ro, DispZoneRestArea);
             BodyTrack.Upload(dev);
             ClothTrack.Upload(dev);
             sw.Stop();
             UploadMs = sw.ElapsedMilliseconds;
             long ownBytes =
-                (long)(SimTris.Length + ActiveTris.Length) * 16 +
+                (long)(SimTris.Length + ActiveTris.Length + ActiveTriWelds.Length) * 16 +
                 (long)Op3Verts.Length * 64 +
+                (long)Op5FrameVerts.Length * 16 +
                 (long)EvalInvRoot.Length * 48 +
-                (long)EvalPelvis.Length * 16;
+                (long)EvalPelvis.Length * 16 +
+                (long)DispDihedralEdges.Length * 32 +
+                (long)(DispVisualEdges.Length + DispZoneTris.Length) * 16;
             TotalUploadMB = ownBytes / (1024.0 * 1024.0) + BodyTrack.UploadMB + ClothTrack.UploadMB;
         }
 
         static void Rel(ref IntPtr p) { if (p != IntPtr.Zero) { ClothQaGpuBatch.Cl.clReleaseMemObject(p); p = IntPtr.Zero; } }
         public void Dispose() {
-            Rel(ref BufSimTris); Rel(ref BufOp3Verts); Rel(ref BufActiveTris);
+            Rel(ref BufSimTris); Rel(ref BufOp3Verts); Rel(ref BufOp5FrameVerts);
+            Rel(ref BufActiveTris); Rel(ref BufActiveTriWelds);
             Rel(ref BufEvalInvRoot); Rel(ref BufEvalPelvis);
+            Rel(ref BufDefaultEvalToUnion); Rel(ref BufDefaultDispMetricFlags);
+            Rel(ref BufDispDihedralEdges); Rel(ref BufDispVisualEdges); Rel(ref BufDispZoneTris); Rel(ref BufDispZoneRestArea);
             BodyTrack?.Dispose();
             ClothTrack?.Dispose();
         }
     }
 
     internal sealed class RadarKernelPair : IDisposable {
-        public IntPtr Program, KernelSkin, KernelRadar;
+        public IntPtr Program, KernelSkin, KernelRadar, KernelSelf;
         public long BuildMs;
         public string BuildOpts = "";
 
@@ -598,6 +1237,8 @@ __kernel void gpu_radar_grid_wg(
             ClothQaGpuBatch.Cl.Check(e1, "clCreateKernel(gpu_op3_skin_disp)");
             KernelRadar = ClothQaGpuBatch.Cl.clCreateKernel(Program, "gpu_radar_grid_wg", out int e2);
             ClothQaGpuBatch.Cl.Check(e2, "clCreateKernel(gpu_radar_grid_wg)");
+            KernelSelf = ClothQaGpuBatch.Cl.clCreateKernel(Program, "gpu_self_radar_wg", out int e3);
+            ClothQaGpuBatch.Cl.Check(e3, "clCreateKernel(gpu_self_radar_wg)");
             sw.Stop();
             BuildMs = sw.ElapsedMilliseconds;
         }
@@ -605,6 +1246,7 @@ __kernel void gpu_radar_grid_wg(
         public void Dispose() {
             if (KernelSkin != IntPtr.Zero) { ClothQaGpuBatch.Cl.clReleaseKernel(KernelSkin); KernelSkin = IntPtr.Zero; }
             if (KernelRadar != IntPtr.Zero) { ClothQaGpuBatch.Cl.clReleaseKernel(KernelRadar); KernelRadar = IntPtr.Zero; }
+            if (KernelSelf != IntPtr.Zero) { ClothQaGpuBatch.Cl.clReleaseKernel(KernelSelf); KernelSelf = IntPtr.Zero; }
             if (Program != IntPtr.Zero) { ClothQaGpuBatch.Cl.clReleaseProgram(Program); Program = IntPtr.Zero; }
         }
     }
@@ -678,9 +1320,16 @@ __kernel void gpu_radar_grid_wg(
         var vertSources = new List<(int slotIdx, int origVert)>();
         var slotTriToUnique = new int[nSlots][];
         var uniqueTris = new List<GpuInt4>();
+        var uniqueOrigMesh = new List<int>();
+        var uniqueOrigLocal = new List<int>();
+        var uniquePairId = new List<int>();
 
         for (int s = 0; s < nSlots; s++) {
             var m = allMeshes[slots[s]];
+            int pairId = m.IsCloth ? (1 + s) : 0;
+            if (m.IsCloth && pairId > 31) {
+                throw new NotSupportedException($"GPU radar supports at most 31 background cloth domains (found pairId={pairId} for '{m.Name}').");
+            }
             var vmap = new int[m.NumVerts];
             Array.Fill(vmap, -1);
             var tmap = new int[m.NumTris];
@@ -693,7 +1342,10 @@ __kernel void gpu_radar_grid_wg(
                 if (vmap[v1] < 0) { vmap[v1] = vertSources.Count; vertSources.Add((slots[s], v1)); }
                 if (vmap[v2] < 0) { vmap[v2] = vertSources.Count; vertSources.Add((slots[s], v2)); }
                 tmap[t] = uniqueTris.Count;
-                uniqueTris.Add(new GpuInt4(vmap[v0], vmap[v1], vmap[v2], 0));
+                uniqueTris.Add(new GpuInt4(vmap[v0], vmap[v1], vmap[v2], pairId));
+                uniqueOrigMesh.Add(m.MeshIndex);
+                uniqueOrigLocal.Add(t);
+                uniquePairId.Add(pairId);
             }
             slotVertMap[s] = vmap;
             slotTriToUnique[s] = tmap;
@@ -866,6 +1518,9 @@ __kernel void gpu_radar_grid_wg(
             CellOffsets = flatOffsets,
             CellTriIdx = flatTriIdx,
             UniqueTris = uniqueTris.Count > 0 ? uniqueTris.ToArray() : new GpuInt4[1],
+            UniqueTriOrigMesh = uniqueOrigMesh.ToArray(),
+            UniqueTriOrigLocal = uniqueOrigLocal.ToArray(),
+            UniqueTriPairId = uniquePairId.ToArray(),
             EvalVerts = evalVerts,
         };
     }
@@ -874,7 +1529,8 @@ __kernel void gpu_radar_grid_wg(
         ClothQaRunner.ClothSimRuntime targetRt, FLVER2.Mesh targetFlvMesh, int[] targetTris, bool[] targetExempt,
         List<BgMeshData> allBgMeshes, List<int> staticSlots, List<int> bgClothSlots,
         List<ClothQaRunner.DecodedClip> clips, Matrix4x4[] flatInvRoot, Vector3[] pelvisPos,
-        Vector3[] refBoxMin, Vector3[] refBoxMax, int radarStride, ParallelOptions pOpts)
+        Vector3[] refBoxMin, Vector3[] refBoxMax, int radarStride, ParallelOptions pOpts,
+        Matrix4x4[][] flatSkelW = null)
     {
         var sw = Stopwatch.StartNew();
 
@@ -882,14 +1538,20 @@ __kernel void gpu_radar_grid_wg(
         var evalGfList = new List<int>();
         var evalWeightList = new List<int>();
         var evalClipList = new List<int>();
+        var defaultDispFlagsList = new List<int>();
         int curF = 0;
         for (int ci = 0; ci < clips.Count; ci++) {
             int nf = clips[ci].NumFrames;
+            string cnLow = (clips[ci].Name ?? "").ToLowerInvariant();
+            bool isIdle = cnLow.StartsWith("a000_000000") || cnLow.Contains("idle");
             for (int f = 0; f < nf; f++) {
                 if ((f % radarStride) == 0) {
+                    int stepW = Math.Min(radarStride, nf - f);
                     evalGfList.Add(curF + f);
-                    evalWeightList.Add(Math.Min(radarStride, nf - f));
+                    evalWeightList.Add(stepW);
                     evalClipList.Add(ci);
+                    int flg = (stepW << 16) | (!isIdle ? 2 : 0) | ((!isIdle && (f & 1) == 0) ? 1 : 0);
+                    defaultDispFlagsList.Add(flg);
                 }
             }
             curF += nf;
@@ -897,48 +1559,85 @@ __kernel void gpu_radar_grid_wg(
         int nEf = evalGfList.Count;
         var evalGf = evalGfList.ToArray();
 
-        // 2. Compact active (non-exempt) target display triangles & OP[3] vertices (skips OP[5] completely!)
+        // 2. Full display vertex layout (original FLVER indexing -> zero remapping for radar, disp_crease, M2 export & M3 depth!) [Antigravity]
         int nDispV = targetRt.NumDispV;
         int nOrigT = targetTris.Length / 3;
         var op3Map = new Dictionary<int, ClothQaRunner.ClothSimRuntime.MdVert>(targetRt.Op3Verts.Count);
         foreach (var mv in targetRt.Op3Verts) op3Map[mv.Idx] = mv;
 
-        var origToActiveV = new int[nDispV];
-        Array.Fill(origToActiveV, -1);
-        var activeVertOrig = new List<int>(nDispV);
-        var activeOp3List = new List<GpuOp3Vert>(nDispV);
-        var activeTriList = new List<GpuInt4>(nOrigT);
+        var op5OrigIdx = targetRt.GetOp5VertIndices();
+        var op5SlotByVert = new Dictionary<int, int>(op5OrigIdx.Length);
+        var isOp5 = new bool[nDispV];
+        for (int i = 0; i < op5OrigIdx.Length; i++) {
+            int vi = op5OrigIdx[i];
+            if (vi >= 0 && vi < nDispV && !op5SlotByVert.ContainsKey(vi)) {
+                op5SlotByVert[vi] = i;
+                isOp5[vi] = true;
+            }
+        }
+        int nOp5V = op5OrigIdx.Length;
 
-        int MapVert(int origV) {
-            int av = origToActiveV[origV];
-            if (av >= 0) return av;
-            av = activeVertOrig.Count;
-            origToActiveV[origV] = av;
-            activeVertOrig.Add(origV);
-            if (op3Map.TryGetValue(origV, out var mv)) {
-                activeOp3List.Add(new GpuOp3Vert {
+        var op3Arr = new GpuOp3Vert[Math.Max(1, nDispV)];
+        for (int v = 0; v < nDispV; v++) {
+            if (op3Map.TryGetValue(v, out var mv)) {
+                op3Arr[v] = new GpuOp3Vert {
                     L0x = mv.LocalT0.X, L0y = mv.LocalT0.Y, L0z = mv.LocalT0.Z, W0 = mv.W0,
                     L1x = mv.LocalT1.X, L1y = mv.LocalT1.Y, L1z = mv.LocalT1.Z, W1 = mv.W1,
                     L2x = mv.LocalT2.X, L2y = mv.LocalT2.Y, L2z = mv.LocalT2.Z, W2 = mv.W2,
                     T0 = mv.T0, T1 = mv.T1, T2 = mv.T2,
-                });
+                };
+            } else if (op5SlotByVert.TryGetValue(v, out int op5Slot) && flatSkelW != null) {
+                op3Arr[v] = new GpuOp3Vert {
+                    L0x = 0f, L0y = 0f, L0z = 0f, W0 = 1f,
+                    T0 = -(op5Slot + 2), T1 = -1, T2 = -1,
+                };
             } else {
-                var bp = targetFlvMesh.Vertices[origV].Position;
-                activeOp3List.Add(new GpuOp3Vert {
+                var bp = targetFlvMesh.Vertices[v].Position;
+                op3Arr[v] = new GpuOp3Vert {
                     L0x = bp.X, L0y = bp.Y, L0z = bp.Z, W0 = 1f,
                     T0 = -1, T1 = -1, T2 = -1,
-                });
+                };
             }
-            return av;
         }
 
+        // Precompute root-removed OP[5] vertex positions ONCE across all union eval frames
+        var op5FrameVerts = new ClothQaGpuBatch.GpuFloat4[Math.Max(1, nEf * Math.Max(1, nOp5V))];
+        if (nOp5V > 0 && flatSkelW != null) {
+            for (int ef = 0; ef < nEf; ef++) {
+                int gf = evalGf[ef];
+                targetRt.EvalOp5Public(flatSkelW[gf]);
+                var invR = flatInvRoot[gf];
+                int fBase = ef * nOp5V;
+                for (int i = 0; i < nOp5V; i++) {
+                    var q = Vector3.Transform(targetRt.DispOut[op5OrigIdx[i]], invR);
+                    op5FrameVerts[fBase + i] = new ClothQaGpuBatch.GpuFloat4(q, 0f);
+                }
+            }
+        }
+
+        // Build non-exempt active triangles (direct FLVER indices, .W = origTriIdx) + bind-pose welded vertex IDs (Track C) [Antigravity]
+        var weldIds = ClothQaBatchEval.BuildWeldedVertIds(targetFlvMesh);
+        var activeTriList = new List<GpuInt4>(nOrigT);
+        var activeWeldList = new List<GpuInt4>(nOrigT);
         for (int t = 0; t < nOrigT; t++) {
             if (targetExempt != null && targetExempt[t]) continue;
-            int a = MapVert(targetTris[t * 3]);
-            int b = MapVert(targetTris[t * 3 + 1]);
-            int c = MapVert(targetTris[t * 3 + 2]);
-            activeTriList.Add(new GpuInt4(a, b, c, 0));
+            int a = targetTris[t * 3];
+            int b = targetTris[t * 3 + 1];
+            int c = targetTris[t * 3 + 2];
+            activeTriList.Add(new GpuInt4(a, b, c, t));
+            activeWeldList.Add(new GpuInt4(weldIds[a], weldIds[b], weldIds[c], 0));
         }
+
+        // Build DispOut crease / stretch / zone topologies (exact parity with CPU ClothQaBatchEval) [Antigravity]
+        var dispRestPos = new Vector3[nDispV];
+        for (int i = 0; i < nDispV; i++) dispRestPos[i] = targetFlvMesh.Vertices[i].Position;
+        var dispDehArr = ClothQaStructureAudit.BuildDihedralEdgesFromMesh(dispRestPos, targetTris, v => v >= 0 && v < nDispV && !isOp5[v]);
+        var dispVisArrRaw = ClothQaStructureAudit.BuildDispVisualEdges(targetFlvMesh, targetTris, isOp5);
+        var dispVisArr = new GpuDispEdge[Math.Max(1, dispVisArrRaw.Length)];
+        for (int i = 0; i < dispVisArrRaw.Length; i++) {
+            dispVisArr[i] = new GpuDispEdge { A = dispVisArrRaw[i].A, B = dispVisArrRaw[i].B, InvRestLen = dispVisArrRaw[i].InvRestLen };
+        }
+        var dispZones = ClothQaStructureAudit.BuildZoneTopology(dispRestPos, targetTris, v => v >= 0 && v < nDispV && !isOp5[v]);
 
         var simT = targetRt.SimTris;
         int nSimT = simT.Count / 3;
@@ -947,10 +1646,12 @@ __kernel void gpu_radar_grid_wg(
 
         var evalInvRoot = new ClothQaGpuBatch.GpuMat34[nEf];
         var evalPelvis = new ClothQaGpuBatch.GpuFloat4[nEf];
+        var defaultE2U = new int[Math.Max(1, nEf)];
         for (int ef = 0; ef < nEf; ef++) {
             int gf = evalGf[ef];
             evalInvRoot[ef] = ClothQaGpuBatch.GpuMat34.FromMatrix4x4(flatInvRoot[gf]);
             evalPelvis[ef] = new ClothQaGpuBatch.GpuFloat4(pelvisPos[gf], 0f);
+            defaultE2U[ef] = ef;
         }
 
         // 3. Build Track A (static body) & Track B (background cloth) per-frame CSR Uniform Grids
@@ -958,21 +1659,41 @@ __kernel void gpu_radar_grid_wg(
         var clothTrack = BuildTrackUniformGrids(allBgMeshes, bgClothSlots, evalGf, refBoxMin, refBoxMax, pOpts);
         sw.Stop();
 
+        var identityVertIdx = new int[nDispV];
+        for (int i = 0; i < nDispV; i++) identityVertIdx[i] = i;
+
         return new GpuRadarHostPack {
             NumP = targetRt.NumP,
-            NActiveV = activeVertOrig.Count,
+            NDispV = nDispV,
+            NActiveV = nDispV,
             NActiveT = activeTriList.Count,
+            NOp5V = (flatSkelW != null) ? nOp5V : 0,
             NEvalFrames = nEf,
             IgnoreNormScale = targetRt.Op3IgnoreNormalScale ? 1 : 0,
-            ActiveVertOrigIdx = activeVertOrig.ToArray(),
+            TargetMeshIdx = targetRt.FlverMeshIdx,
+            TargetClothName = targetRt.Name,
+            BgClothMeshIndices = bgClothSlots.Select(s => allBgMeshes[s].MeshIndex).ToArray(),
+            BgClothNames = bgClothSlots.Select(s => allBgMeshes[s].Name).ToArray(),
+            ActiveVertOrigIdx = identityVertIdx,
             EvalGlobalFrames = evalGf,
             EvalStepWeights = evalWeightList.ToArray(),
             EvalClipIdx = evalClipList.ToArray(),
+            DefaultEvalToUnion = defaultE2U,
+            DefaultDispMetricFlags = defaultDispFlagsList.Count > 0 ? defaultDispFlagsList.ToArray() : new int[1],
             SimTris = simTriArr,
-            Op3Verts = activeOp3List.Count > 0 ? activeOp3List.ToArray() : new GpuOp3Vert[1],
+            Op3Verts = op3Arr,
+            Op5FrameVerts = op5FrameVerts,
             ActiveTris = activeTriList.Count > 0 ? activeTriList.ToArray() : new GpuInt4[1],
+            ActiveTriWelds = activeWeldList.Count > 0 ? activeWeldList.ToArray() : new GpuInt4[1],
             EvalInvRoot = evalInvRoot,
             EvalPelvis = evalPelvis,
+            DispDihedralEdges = dispDehArr.Length > 0 ? dispDehArr : new ClothQaStructureAudit.SimDihedralEdge[1],
+            DispVisualEdges = dispVisArr,
+            DispZoneTris = dispZones.Tris.Length > 0 ? dispZones.Tris : new ClothQaStructureAudit.SimZoneTri[1],
+            DispZoneRestArea = dispZones.ZoneRestArea,
+            NDispDihedral = dispDehArr.Length,
+            NDispEdges = dispVisArrRaw.Length,
+            NDispZoneTris = dispZones.ActiveZoneCount > 0 ? dispZones.Tris.Length : 0,
             BodyTrack = bodyTrack,
             ClothTrack = clothTrack,
             HasBgCloth = bgClothSlots.Count > 0 && clothTrack.TotalTrisUnique > 0,
@@ -980,87 +1701,278 @@ __kernel void gpu_radar_grid_wg(
         };
     }
 
+    internal sealed class RadarDispatchOptions {
+        public int NEvalFramesOverride = 0;          // >0 for dual-exam view subset
+        public IntPtr BufEvalToUnion = IntPtr.Zero;  // view's [nActiveEval] -> union ef
+        public IntPtr BufDispMetricFlags = IntPtr.Zero;
+        public bool EnableSelfIntersection = true;
+        public bool EnableDispMetrics = true;
+        public bool EmitHitIndices = false;
+        public int MaxHitsPerFrame = 8192;
+        public bool EnableBodyBlame = false;
+        public int NCol = 0;
+        public int ColCap = 1;
+        public ClothQaGpuBatch.GpuCandColGeom[] CandColGeom = null;
+        public IntPtr BufColEnabled = IntPtr.Zero;
+        public IntPtr BufUnionColGoalPos = IntPtr.Zero;
+        public IntPtr BufUnionColGoalRot = IntPtr.Zero;
+        public bool DumpDispVerts = false;
+        public string[] ExportDirsByCand = null; // Optional: per-candidate dir to stream-write mesh_<idx>_verts.f32 + qa_hits_v2.bin!
+        public int ExportTotalFrames = 0;
+        // M3 zero-copy in-VRAM callback: invoked inside cChunk loop right after hit-overflow retry while bDisp/bHitRecs/bHitCnts are hot! [Antigravity]
+        public Action<int, int, int, int, IntPtr, IntPtr, IntPtr> PostRadarChunkHook = null;
+    }
+
     internal sealed class RadarDispatchResult {
         public GpuFrameRadarOut[] OutByCandFrame; // [nC * nEvalFrames]
-        public ClothQaGpuBatch.GpuFloat4[] DumpActiveDisp; // optional [nC * nEvalFrames * nActiveV]
-        public double WriteMs, SkinKernelMs, RadarKernelMs, ReadMs, WallMs, HostCpuPct;
+        public double[] ColBodyBlameCm2;          // [nC * colCap]
+        public ClothQaGpuBatch.GpuFloat4[] DumpActiveDisp; // optional [nC * nEvalFrames * nDispV]
+        public int HitOverflowFrames, SelfScratchOverflowFrames, SelfBigTriOverflowFrames;
+        public double WriteMs, SkinKernelMs, RadarKernelMs, SelfKernelMs, ReadMs, WallMs, HostCpuPct;
+    }
+
+    static void WriteGpuQaHitsV2(
+        string exportDir, GpuRadarHostPack pack, int totalFrames,
+        GpuHitRecord[] candHits, uint[] candHitCounts, int maxHitsPerFrame)
+    {
+        // Pair 0 = Body (track=0, mesh_b=-1); Pair 1..nBg = BgCloth[p-1] (track=1)
+        int nBg = pack.BgClothNames.Length;
+        int nPairs = 1 + nBg;
+        var pairFrames = new List<(int fr, int[] trisA, int[] pairsB)>[nPairs];
+        for (int p = 0; p < nPairs; p++) pairFrames[p] = new List<(int, int[], int[])>();
+
+        var perPairA = new HashSet<int>[nPairs];
+        var perPairB = new HashSet<long>[nPairs];
+        for (int p = 0; p < nPairs; p++) { perPairA[p] = new HashSet<int>(); perPairB[p] = new HashSet<long>(); }
+
+        for (int fr = 0; fr < totalFrames; fr++) {
+            uint cnt = candHitCounts[fr];
+            if (cnt == 0) continue;
+            for (int p = 0; p < nPairs; p++) { perPairA[p].Clear(); perPairB[p].Clear(); }
+            long hBase = (long)fr * maxHitsPerFrame;
+            for (uint k = 0; k < cnt; k++) {
+                var rec = candHits[hBase + k];
+                uint side = (rec.Meta >> 28) & 0xFu;
+                uint track = (rec.Meta >> 24) & 0xFu;
+                int pid = (int)(rec.Meta & 0xFFu);
+                if (pid < 0 || pid >= nPairs) continue;
+                if (side == 0u) {
+                    perPairA[pid].Add(rec.TriIdx);
+                } else if (side == 1u && track == 0u) {
+                    if (rec.TriIdx >= 0 && rec.TriIdx < pack.BodyTrack.UniqueTriOrigMesh.Length) {
+                        int mIdx = pack.BodyTrack.UniqueTriOrigMesh[rec.TriIdx];
+                        int lTri = pack.BodyTrack.UniqueTriOrigLocal[rec.TriIdx];
+                        perPairB[0].Add(((long)mIdx << 32) | (uint)lTri);
+                    }
+                } else if (side == 2u && track == 1u) {
+                    if (rec.TriIdx >= 0 && rec.TriIdx < pack.ClothTrack.UniqueTriOrigMesh.Length) {
+                        int mIdx = pack.ClothTrack.UniqueTriOrigMesh[rec.TriIdx];
+                        int lTri = pack.ClothTrack.UniqueTriOrigLocal[rec.TriIdx];
+                        perPairB[pid].Add(((long)mIdx << 32) | (uint)lTri);
+                    }
+                }
+            }
+            for (int p = 0; p < nPairs; p++) {
+                if (perPairA[p].Count == 0) continue;
+                var aArr = perPairA[p].ToArray(); Array.Sort(aArr);
+                var bKeys = perPairB[p].ToArray(); Array.Sort(bKeys);
+                var bArr = new int[bKeys.Length * 2];
+                for (int i = 0; i < bKeys.Length; i++) {
+                    bArr[i * 2] = (int)(bKeys[i] >> 32);
+                    bArr[i * 2 + 1] = (int)(bKeys[i] & 0xFFFFFFFFL);
+                }
+                pairFrames[p].Add((fr, aArr, bArr));
+            }
+        }
+
+        Directory.CreateDirectory(exportDir);
+        string binPath = Path.Combine(exportDir, "qa_hits_v2.bin");
+        using var fs = new FileStream(binPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
+        using var bw = new BinaryWriter(fs, System.Text.Encoding.UTF8);
+        bw.Write((byte)'Q'); bw.Write((byte)'A'); bw.Write((byte)'H'); bw.Write((byte)'2');
+        bw.Write(2u);
+        bw.Write((uint)totalFrames);
+        bw.Write((uint)nPairs);
+        bw.Write(0u);
+
+        void WriteStr(string s) {
+            byte[] b = System.Text.Encoding.UTF8.GetBytes(s ?? "");
+            bw.Write((uint)b.Length);
+            bw.Write(b);
+        }
+
+        for (int p = 0; p < nPairs; p++) {
+            byte track = (byte)(p == 0 ? 0 : 1);
+            int meshB = p == 0 ? -1 : pack.BgClothMeshIndices[p - 1];
+            string cnB = p == 0 ? "" : pack.BgClothNames[p - 1];
+            string pname = p == 0 ? $"{pack.TargetClothName}_vs_Body" : $"{pack.TargetClothName}_vs_{cnB}";
+            bw.Write(track);
+            bw.Write(pack.TargetMeshIdx);
+            bw.Write(meshB);
+            WriteStr(pname);
+            WriteStr(pack.TargetClothName);
+            WriteStr(cnB);
+            var flist = pairFrames[p];
+            bw.Write((uint)flist.Count);
+            foreach (var (fr, aArr, bArr) in flist) {
+                bw.Write(fr);
+                bw.Write((uint)Math.Max(aArr.Length, bArr.Length / 2));
+                bw.Write((uint)aArr.Length);
+                for (int i = 0; i < aArr.Length; i++) bw.Write(aArr[i]);
+                bw.Write((uint)(bArr.Length / 2));
+                for (int i = 0; i < bArr.Length; i++) bw.Write(bArr[i]);
+            }
+        }
     }
 
     internal static RadarDispatchResult DispatchRadarFromDeviceSimPos(
         ClothQaGpuBatch.OpenClDeviceContext dev, RadarKernelPair kp, GpuRadarHostPack pack,
-        IntPtr bDeviceSimPos, int nC, int lws, int chunkCands)
+        IntPtr bDeviceSimPos, int nC, int lws, int chunkCands, RadarDispatchOptions opt = null)
     {
-        int nEf = pack.NEvalFrames;
+        opt ??= new RadarDispatchOptions();
+        int nEf = opt.NEvalFramesOverride > 0 ? opt.NEvalFramesOverride : pack.NEvalFrames;
+        IntPtr bufE2U = opt.BufEvalToUnion != IntPtr.Zero ? opt.BufEvalToUnion : pack.BufDefaultEvalToUnion;
+        IntPtr bufDFlags = opt.BufDispMetricFlags != IntPtr.Zero ? opt.BufDispMetricFlags : pack.BufDefaultDispMetricFlags;
+
         int numP = pack.NumP;
-        int nActV = pack.NActiveV;
+        int nDispV = pack.NDispV;
         int nActT = pack.NActiveT;
+        bool hasAnyExport = opt.ExportDirsByCand != null && opt.ExportDirsByCand.Any(s => !string.IsNullOrWhiteSpace(s));
+        if (hasAnyExport && opt.ExportTotalFrames > 0 && opt.ExportTotalFrames != nEf) {
+            throw new InvalidOperationException(
+                $"GPU display/hit export requires 60Hz stride=1 (nEvalFrames={nEf} != ExportTotalFrames={opt.ExportTotalFrames}); " +
+                "refusing to write misaligned verts.f32 / qa_hits_v2.bin.");
+        }
+        bool emitHits = opt.EmitHitIndices || hasAnyExport || (opt.PostRadarChunkHook != null);
+        int maxHitsPerFrame = emitHits ? Math.Max(256, opt.MaxHitsPerFrame) : 1;
+        bool doBlame = opt.EnableBodyBlame && opt.NCol > 0 && opt.CandColGeom != null && opt.BufColEnabled != IntPtr.Zero;
+        int colCap = Math.Max(1, opt.ColCap);
+
         int cChunk = Math.Clamp(chunkCands, 1, Math.Max(1, nC));
-        long maxChunkCF = Math.Max(1, (280L * 1024 * 1024) / Math.Max(16, (long)nActV * 16));
+        long bytesPerCF = (long)Math.Max(1, nDispV) * 16L + (emitHits ? (long)maxHitsPerFrame * 8L : 0L);
+        long maxChunkCF = Math.Max(1, (320L * 1024 * 1024) / Math.Max(16, bytesPerCF));
         if ((long)cChunk * nEf > maxChunkCF) cChunk = Math.Max(1, (int)(maxChunkCF / Math.Max(1, nEf)));
 
         var outFlat = new GpuFrameRadarOut[nC * nEf];
+        ClothQaGpuBatch.GpuFloat4[] dumpDisp = opt.DumpDispVerts ? new ClothQaGpuBatch.GpuFloat4[(long)nC * nEf * nDispV] : null;
+        var bodyBlameAgg = new double[nC * colCap];
+
         var proc = Process.GetCurrentProcess();
         var cpu0 = proc.TotalProcessorTime;
         var swWall = Stopwatch.StartNew();
-        double skinMs = 0, radarMs = 0, readMs = 0;
-        IntPtr bDisp = IntPtr.Zero, bOut = IntPtr.Zero;
+        double skinMs = 0, radarMs = 0, selfMs = 0, readMs = 0;
+        int hitOvfFrames = 0, selfScratchOvfFrames = 0, selfBigTriOvfFrames = 0;
+
+        IntPtr bDisp = IntPtr.Zero, bOut = IntPtr.Zero, bHitRecs = IntPtr.Zero, bHitCnts = IntPtr.Zero;
+        IntPtr bColGeom = IntPtr.Zero, bBodyBlame = IntPtr.Zero, bSelfScratch = IntPtr.Zero;
+        IntPtr bDummy = IntPtr.Zero;
         try {
-            bDisp = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, (nuint)((long)cChunk * nEf * Math.Max(1, nActV) * 16));
-            bOut = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_WRITE_ONLY, (nuint)((long)cChunk * nEf * Marshal.SizeOf<GpuFrameRadarOut>()));
+            bDummy = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, 64);
+            bDisp = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, (nuint)((long)cChunk * nEf * Math.Max(1, nDispV) * 16L));
+            bOut = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, (nuint)((long)cChunk * nEf * Marshal.SizeOf<GpuFrameRadarOut>()));
+            if (emitHits) {
+                bHitRecs = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, (nuint)((long)cChunk * nEf * maxHitsPerFrame * Marshal.SizeOf<GpuHitRecord>()));
+                bHitCnts = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, (nuint)((long)cChunk * nEf * 4L));
+            }
+            if (doBlame) {
+                bColGeom = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_ONLY, opt.CandColGeom);
+                var zeroBlame = new uint[nC * colCap];
+                bBodyBlame = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, zeroBlame);
+            }
+            int selfSubSlots = 0, maxEntriesPerSlot = 1;
+            if (opt.EnableSelfIntersection && nActT >= 2) {
+                maxEntriesPerSlot = Math.Max(16384, nActT * 12);
+                long maxSelfBytes = 128L * 1024 * 1024;
+                selfSubSlots = (int)Math.Clamp(maxSelfBytes / ((long)maxEntriesPerSlot * 4L), 32, 512);
+                bSelfScratch = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, (nuint)((long)selfSubSlots * maxEntriesPerSlot * 4L));
+            }
 
             nuint ptrSz = (nuint)IntPtr.Size;
             ulong skinLmemBytes = (ulong)(3 * numP) * 4UL;
-            ulong radarLmemBytes = (ulong)lws * 4UL;
+            ulong radarLmemBytes = (ulong)(lws + 8 * colCap + 4) * 4UL;
+            ulong selfLmemBytes = (ulong)(4097 + 256 + lws + 16) * 4UL;
             var sw = new Stopwatch();
             var chunkOutBuf = new GpuFrameRadarOut[cChunk * nEf];
+            ClothQaGpuBatch.GpuFloat4[] chunkDispBuf = (opt.DumpDispVerts || hasAnyExport) ? new ClothQaGpuBatch.GpuFloat4[(long)cChunk * nEf * nDispV] : null;
+            GpuHitRecord[] chunkHitBuf = hasAnyExport ? new GpuHitRecord[(long)cChunk * nEf * maxHitsPerFrame] : null;
+            uint[] chunkHitCntBuf = hasAnyExport ? new uint[cChunk * nEf] : null;
 
             for (int cStart = 0; cStart < nC; cStart += cChunk) {
                 int curC = Math.Min(cChunk, nC - cStart);
                 int totalCF = curC * nEf;
 
+                // 1. Kernel 2a: Skin ALL display vertices (OP[3] + OP[5])
                 IntPtr ks = kp.KernelSkin;
                 int v;
                 v = curC; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 0, 4, ref v), "ks0");
                 v = nEf; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 1, 4, ref v), "ks1");
                 v = numP; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 2, 4, ref v), "ks2");
-                v = nActV; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 3, 4, ref v), "ks3");
-                v = pack.IgnoreNormScale; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 4, 4, ref v), "ks4");
-                v = cStart; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 5, 4, ref v), "ks5");
+                v = nDispV; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 3, 4, ref v), "ks3");
+                v = pack.NOp5V; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 4, 4, ref v), "ks4");
+                v = pack.IgnoreNormScale; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 5, 4, ref v), "ks5");
+                v = cStart; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 6, 4, ref v), "ks6");
                 IntPtr b;
-                b = pack.BufSimTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 6, ptrSz, ref b), "ks6");
-                b = pack.BufOp3Verts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 7, ptrSz, ref b), "ks7");
-                b = pack.BufEvalInvRoot; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 8, ptrSz, ref b), "ks8");
-                b = bDeviceSimPos; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 9, ptrSz, ref b), "ks9");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 10, ptrSz, ref bDisp), "ks10");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArgNull(ks, 11, (nuint)skinLmemBytes, IntPtr.Zero), "ks11");
+                b = pack.BufSimTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 7, ptrSz, ref b), "ks7");
+                b = pack.BufOp3Verts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 8, ptrSz, ref b), "ks8");
+                b = bufE2U; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 9, ptrSz, ref b), "ks9");
+                b = pack.BufEvalInvRoot; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 10, ptrSz, ref b), "ks10");
+                b = pack.BufOp5FrameVerts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 11, ptrSz, ref b), "ks11");
+                b = bDeviceSimPos; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 12, ptrSz, ref b), "ks12");
+                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 13, ptrSz, ref bDisp), "ks13");
+                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArgNull(ks, 14, (nuint)skinLmemBytes, IntPtr.Zero), "ks14");
 
                 var gws = new[] { (nuint)((long)totalCF * lws) };
                 var lwsArr = new[] { (nuint)lws };
                 ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueNDRangeKernel(dev.Queue, ks, 1, IntPtr.Zero, gws, lwsArr, 0, IntPtr.Zero, out IntPtr evSkin), "enqSkinDev");
 
+                // 2. Kernel 2b: Dual-Track CSR Radar + DispMetrics + Body Blame + Compact Hit Buffer
                 IntPtr kr = kp.KernelRadar;
                 v = curC; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 0, 4, ref v), "kr0");
                 v = nEf; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 1, 4, ref v), "kr1");
-                v = nActV; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 2, 4, ref v), "kr2");
+                v = nDispV; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 2, 4, ref v), "kr2");
                 v = nActT; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 3, 4, ref v), "kr3");
                 v = pack.BodyTrack.NumVertsPerFrame; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 4, 4, ref v), "kr4");
                 v = pack.ClothTrack.NumVertsPerFrame; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 5, 4, ref v), "kr5");
                 v = pack.HasBgCloth ? 1 : 0; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 6, 4, ref v), "kr6");
-                b = pack.BufActiveTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 7, ptrSz, ref b), "kr7");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 8, ptrSz, ref bDisp), "kr8");
-                b = pack.BufEvalPelvis; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 9, ptrSz, ref b), "kr9");
-                b = pack.BodyTrack.BufHeaders; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 10, ptrSz, ref b), "kr10");
-                b = pack.BodyTrack.BufCellOffsets; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 11, ptrSz, ref b), "kr11");
-                b = pack.BodyTrack.BufCellTriIdx; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 12, ptrSz, ref b), "kr12");
-                b = pack.BodyTrack.BufUniqueTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 13, ptrSz, ref b), "kr13");
-                b = pack.BodyTrack.BufEvalVerts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 14, ptrSz, ref b), "kr14");
-                b = pack.ClothTrack.BufHeaders; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 15, ptrSz, ref b), "kr15");
-                b = pack.ClothTrack.BufCellOffsets; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 16, ptrSz, ref b), "kr16");
-                b = pack.ClothTrack.BufCellTriIdx; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 17, ptrSz, ref b), "kr17");
-                b = pack.ClothTrack.BufUniqueTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 18, ptrSz, ref b), "kr18");
-                b = pack.ClothTrack.BufEvalVerts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 19, ptrSz, ref b), "kr19");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 20, ptrSz, ref bOut), "kr20");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArgNull(kr, 21, (nuint)radarLmemBytes, IntPtr.Zero), "kr21");
+                v = cStart; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 7, 4, ref v), "kr7");
+                v = opt.EnableDispMetrics ? 1 : 0; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 8, 4, ref v), "kr8");
+                v = emitHits ? 1 : 0; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 9, 4, ref v), "kr9");
+                v = maxHitsPerFrame; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 10, 4, ref v), "kr10");
+                v = doBlame ? 1 : 0; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 11, 4, ref v), "kr11");
+                v = doBlame ? opt.NCol : 0; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 12, 4, ref v), "kr12");
+                v = colCap; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 13, 4, ref v), "kr13");
+                v = pack.NDispDihedral; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 14, 4, ref v), "kr14");
+                v = pack.NDispEdges; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 15, 4, ref v), "kr15");
+                v = pack.NDispZoneTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 16, 4, ref v), "kr16");
+                b = bufE2U; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 17, ptrSz, ref b), "kr17");
+                b = bufDFlags; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 18, ptrSz, ref b), "kr18");
+                b = pack.BufActiveTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 19, ptrSz, ref b), "kr19");
+                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 20, ptrSz, ref bDisp), "kr20");
+                b = pack.BufEvalPelvis; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 21, ptrSz, ref b), "kr21");
+                b = pack.BodyTrack.BufHeaders; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 22, ptrSz, ref b), "kr22");
+                b = pack.BodyTrack.BufCellOffsets; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 23, ptrSz, ref b), "kr23");
+                b = pack.BodyTrack.BufCellTriIdx; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 24, ptrSz, ref b), "kr24");
+                b = pack.BodyTrack.BufUniqueTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 25, ptrSz, ref b), "kr25");
+                b = pack.BodyTrack.BufEvalVerts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 26, ptrSz, ref b), "kr26");
+                b = pack.ClothTrack.BufHeaders; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 27, ptrSz, ref b), "kr27");
+                b = pack.ClothTrack.BufCellOffsets; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 28, ptrSz, ref b), "kr28");
+                b = pack.ClothTrack.BufCellTriIdx; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 29, ptrSz, ref b), "kr29");
+                b = pack.ClothTrack.BufUniqueTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 30, ptrSz, ref b), "kr30");
+                b = pack.ClothTrack.BufEvalVerts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 31, ptrSz, ref b), "kr31");
+                b = pack.BufDispDihedralEdges; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 32, ptrSz, ref b), "kr32");
+                b = pack.BufDispVisualEdges; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 33, ptrSz, ref b), "kr33");
+                b = pack.BufDispZoneTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 34, ptrSz, ref b), "kr34");
+                b = pack.BufDispZoneRestArea; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 35, ptrSz, ref b), "kr35");
+                b = doBlame ? bColGeom : bDummy; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 36, ptrSz, ref b), "kr36");
+                b = doBlame ? opt.BufColEnabled : bDummy; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 37, ptrSz, ref b), "kr37");
+                b = doBlame ? opt.BufUnionColGoalPos : bDummy; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 38, ptrSz, ref b), "kr38");
+                b = doBlame ? opt.BufUnionColGoalRot : bDummy; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 39, ptrSz, ref b), "kr39");
+                b = pack.BufEvalInvRoot; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 40, ptrSz, ref b), "kr40");
+                b = doBlame ? bBodyBlame : bDummy; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 41, ptrSz, ref b), "kr41");
+                b = emitHits ? bHitRecs : bDummy; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 42, ptrSz, ref b), "kr42");
+                b = emitHits ? bHitCnts : bDummy; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 43, ptrSz, ref b), "kr43");
+                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 44, ptrSz, ref bOut), "kr44");
+                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArgNull(kr, 45, (nuint)radarLmemBytes, IntPtr.Zero), "kr45");
 
                 ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueNDRangeKernel(dev.Queue, kr, 1, IntPtr.Zero, gws, lwsArr, 0, IntPtr.Zero, out IntPtr evRadar), "enqRadarDev");
                 ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clWaitForEvents(2, new[] { evSkin, evRadar }), "waitRadarDev");
@@ -1074,17 +1986,162 @@ __kernel void gpu_radar_grid_wg(
                 ClothQaGpuBatch.Cl.clReleaseEvent(evSkin);
                 ClothQaGpuBatch.Cl.clReleaseEvent(evRadar);
 
+                // 3. Kernel 2c: Track C Same-Domain Self-Intersection (chunked into <=selfSubSlots WGs to bound scratch VRAM) [Antigravity]
+                if (opt.EnableSelfIntersection && nActT >= 2 && bSelfScratch != IntPtr.Zero) {
+                    IntPtr kSelf = kp.KernelSelf;
+                    for (int subStart = 0; subStart < totalCF; subStart += selfSubSlots) {
+                        int subCount = Math.Min(selfSubSlots, totalCF - subStart);
+                        v = subStart; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 0, 4, ref v), "kself0");
+                        v = subCount; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 1, 4, ref v), "kself1");
+                        v = nDispV; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 2, 4, ref v), "kself2");
+                        v = nActT; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 3, 4, ref v), "kself3");
+                        v = maxEntriesPerSlot; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 4, 4, ref v), "kself4");
+                        b = pack.BufActiveTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 5, ptrSz, ref b), "kself5");
+                        b = pack.BufActiveTriWelds; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 6, ptrSz, ref b), "kself6");
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 7, ptrSz, ref bDisp), "kself7");
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 8, ptrSz, ref bSelfScratch), "kself8");
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kSelf, 9, ptrSz, ref bOut), "kself9");
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArgNull(kSelf, 10, (nuint)selfLmemBytes, IntPtr.Zero), "kself10");
+
+                        var gwsS = new[] { (nuint)((long)subCount * lws) };
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueNDRangeKernel(dev.Queue, kSelf, 1, IntPtr.Zero, gwsS, lwsArr, 0, IntPtr.Zero, out IntPtr evSelf), "enqSelf");
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clWaitForEvents(1, new[] { evSelf }), "waitSelf");
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clGetEventProfilingInfo(evSelf, ClothQaGpuBatch.Cl.PROFILING_COMMAND_START, 8, out ulong sf0, out _), "psf0");
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clGetEventProfilingInfo(evSelf, ClothQaGpuBatch.Cl.PROFILING_COMMAND_END, 8, out ulong sf1, out _), "psf1");
+                        selfMs += (sf1 >= sf0 ? (sf1 - sf0) : 0UL) / 1e6;
+                        ClothQaGpuBatch.Cl.clReleaseEvent(evSelf);
+                    }
+                }
+
                 sw.Restart();
                 var hOut = GCHandle.Alloc(chunkOutBuf, GCHandleType.Pinned);
                 try {
                     ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueReadBuffer(dev.Queue, bOut, 1, 0, (nuint)((long)totalCF * Marshal.SizeOf<GpuFrameRadarOut>()), hOut.AddrOfPinnedObject(), 0, IntPtr.Zero, IntPtr.Zero), "rdRadarDev");
                 } finally { hOut.Free(); }
+
+                // Detect hit buffer overflow (bit 0) and auto-expand & rerun Kernel 2b once (without duplicating body blame or rerunning Track C)
+                int chunkHitOvf = 0;
+                for (int i = 0; i < totalCF; i++) {
+                    int ovf = chunkOutBuf[i].HitOverflow;
+                    if ((ovf & 1) != 0) chunkHitOvf++;
+                }
+                if (emitHits && chunkHitOvf > 0 && maxHitsPerFrame < 32768) {
+                    int newMaxHits = 32768;
+                    Console.Error.WriteLine($"[GPU-RADAR] Hit buffer overflow on {chunkHitOvf} frames at cap={maxHitsPerFrame}; auto-expanding to {newMaxHits} and re-running Kernel 2b.");
+                    var savedSelf = new (int sh, float sa, int selfOvf)[totalCF];
+                    for (int i = 0; i < totalCF; i++) savedSelf[i] = (chunkOutBuf[i].SelfHits, chunkOutBuf[i].SelfAreaCm2, chunkOutBuf[i].HitOverflow & 6);
+                    if (bHitRecs != IntPtr.Zero) { ClothQaGpuBatch.Cl.clReleaseMemObject(bHitRecs); bHitRecs = IntPtr.Zero; }
+                    maxHitsPerFrame = newMaxHits;
+                    bHitRecs = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, (nuint)((long)cChunk * nEf * maxHitsPerFrame * Marshal.SizeOf<GpuHitRecord>()));
+                    if (hasAnyExport) chunkHitBuf = new GpuHitRecord[(long)cChunk * nEf * maxHitsPerFrame];
+                    v = maxHitsPerFrame; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 10, 4, ref v), "kr10_retry");
+                    v = 0; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 11, 4, ref v), "kr11_retry_noblame");
+                    ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 42, ptrSz, ref bHitRecs), "kr42_retry");
+                    ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueNDRangeKernel(dev.Queue, kr, 1, IntPtr.Zero, gws, lwsArr, 0, IntPtr.Zero, out IntPtr evRetry), "enqRadarRetry");
+                    ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clWaitForEvents(1, new[] { evRetry }), "waitRadarRetry");
+                    ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clGetEventProfilingInfo(evRetry, ClothQaGpuBatch.Cl.PROFILING_COMMAND_START, 8, out ulong rr0, out _), "prr0");
+                    ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clGetEventProfilingInfo(evRetry, ClothQaGpuBatch.Cl.PROFILING_COMMAND_END, 8, out ulong rr1, out _), "prr1");
+                    radarMs += (rr1 >= rr0 ? (rr1 - rr0) : 0UL) / 1e6;
+                    ClothQaGpuBatch.Cl.clReleaseEvent(evRetry);
+                    var hOutR = GCHandle.Alloc(chunkOutBuf, GCHandleType.Pinned);
+                    try {
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueReadBuffer(dev.Queue, bOut, 1, 0, (nuint)((long)totalCF * Marshal.SizeOf<GpuFrameRadarOut>()), hOutR.AddrOfPinnedObject(), 0, IntPtr.Zero, IntPtr.Zero), "rdRadarRetry");
+                    } finally { hOutR.Free(); }
+                    for (int i = 0; i < totalCF; i++) {
+                        chunkOutBuf[i].SelfHits = savedSelf[i].sh;
+                        chunkOutBuf[i].SelfAreaCm2 = savedSelf[i].sa;
+                        chunkOutBuf[i].HitOverflow |= savedSelf[i].selfOvf;
+                    }
+                }
+
+                for (int i = 0; i < totalCF; i++) {
+                    int ovf = chunkOutBuf[i].HitOverflow;
+                    if ((ovf & 1) != 0) hitOvfFrames++;
+                    if ((ovf & 2) != 0) selfScratchOvfFrames++;
+                    if ((ovf & 4) != 0) selfBigTriOvfFrames++;
+                }
+
                 for (int ef = 0; ef < nEf; ef++) {
                     int efOff = ef * curC;
                     for (int lc = 0; lc < curC; lc++) outFlat[(cStart + lc) * nEf + ef] = chunkOutBuf[efOff + lc];
                 }
+
+                // M3 Zero-Copy Hook: consume hot bDisp + bHitRecs + bHitCnts directly in VRAM before next chunk overwrites them! [Antigravity]
+                if (opt.PostRadarChunkHook != null) {
+                    opt.PostRadarChunkHook(cStart, curC, nEf, maxHitsPerFrame, bDisp, bHitRecs, bHitCnts);
+                }
+
+                bool chunkNeedsExport = false;
+                if (hasAnyExport) {
+                    for (int lc = 0; lc < curC; lc++) {
+                        if (!string.IsNullOrWhiteSpace(opt.ExportDirsByCand[cStart + lc])) { chunkNeedsExport = true; break; }
+                    }
+                }
+                if (opt.DumpDispVerts || chunkNeedsExport) {
+                    var hD = GCHandle.Alloc(chunkDispBuf, GCHandleType.Pinned);
+                    try {
+                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueReadBuffer(dev.Queue, bDisp, 1, 0, (nuint)((long)totalCF * nDispV * 16L), hD.AddrOfPinnedObject(), 0, IntPtr.Zero, IntPtr.Zero), "rdDispDev");
+                    } finally { hD.Free(); }
+                    if (opt.DumpDispVerts) {
+                        for (int ef = 0; ef < nEf; ef++) {
+                            for (int lc = 0; lc < curC; lc++) {
+                                Array.Copy(chunkDispBuf, ((long)ef * curC + lc) * nDispV, dumpDisp, ((long)(cStart + lc) * nEf + ef) * nDispV, nDispV);
+                            }
+                        }
+                    }
+                    if (chunkNeedsExport) {
+                        var hHc = GCHandle.Alloc(chunkHitCntBuf, GCHandleType.Pinned);
+                        var hHr = GCHandle.Alloc(chunkHitBuf, GCHandleType.Pinned);
+                        try {
+                            ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueReadBuffer(dev.Queue, bHitCnts, 1, 0, (nuint)((long)totalCF * 4L), hHc.AddrOfPinnedObject(), 0, IntPtr.Zero, IntPtr.Zero), "rdHitCnts");
+                            ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueReadBuffer(dev.Queue, bHitRecs, 1, 0, (nuint)((long)totalCF * maxHitsPerFrame * Marshal.SizeOf<GpuHitRecord>()), hHr.AddrOfPinnedObject(), 0, IntPtr.Zero, IntPtr.Zero), "rdHitRecs");
+                        } finally { hHc.Free(); hHr.Free(); }
+
+                        int expFrames = opt.ExportTotalFrames > 0 ? opt.ExportTotalFrames : nEf;
+                        for (int lc = 0; lc < curC; lc++) {
+                            string eDir = opt.ExportDirsByCand[cStart + lc];
+                            if (string.IsNullOrWhiteSpace(eDir)) continue;
+                            Directory.CreateDirectory(eDir);
+                            var flatV = new float[expFrames * nDispV * 3];
+                            var cHits = new GpuHitRecord[(long)expFrames * maxHitsPerFrame];
+                            var cHitCnt = new uint[expFrames];
+                            int copyF = Math.Min(expFrames, nEf);
+                            for (int ef = 0; ef < copyF; ef++) {
+                                long srcV = ((long)ef * curC + lc) * nDispV;
+                                int dstV = ef * nDispV * 3;
+                                for (int vi = 0; vi < nDispV; vi++) {
+                                    var p = chunkDispBuf[srcV + vi];
+                                    flatV[dstV + vi * 3 + 0] = p.X;
+                                    flatV[dstV + vi * 3 + 1] = p.Y;
+                                    flatV[dstV + vi * 3 + 2] = p.Z;
+                                }
+                                int wgIdx = ef * curC + lc;
+                                uint hc = chunkHitCntBuf[wgIdx];
+                                cHitCnt[ef] = hc;
+                                if (hc > 0) Array.Copy(chunkHitBuf, (long)wgIdx * maxHitsPerFrame, cHits, (long)ef * maxHitsPerFrame, hc);
+                            }
+                            using (var fs = new FileStream(Path.Combine(eDir, $"mesh_{pack.TargetMeshIdx}_verts.f32"), FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16)) {
+                                fs.Write(MemoryMarshal.AsBytes(flatV.AsSpan()));
+                            }
+                            WriteGpuQaHitsV2(eDir, pack, expFrames, cHits, cHitCnt, maxHitsPerFrame);
+                        }
+                    }
+                }
                 sw.Stop();
                 readMs += sw.Elapsed.TotalMilliseconds;
+            }
+
+            if (doBlame) {
+                var blameU = new uint[nC * colCap];
+                ClothQaGpuBatch.Cl.ReadArray(dev.Queue, bBodyBlame, blameU);
+                for (int i = 0; i < blameU.Length; i++) bodyBlameAgg[i] = blameU[i] * 0.01;
+            }
+
+            if (hitOvfFrames > 0) {
+                Console.Error.WriteLine($"[GPU-RADAR WARN] Hit buffer still overflowed on {hitOvfFrames} candidate-frames even at cap={maxHitsPerFrame}; some hit triangles may be truncated.");
+            }
+            if (selfScratchOvfFrames > 0 || selfBigTriOvfFrames > 0) {
+                Console.Error.WriteLine($"[GPU-SELF-RADAR WARN] Track C self-intersection overflow on '{pack.TargetClothName}': scratchOverflowFrames={selfScratchOvfFrames} (cap={maxEntriesPerSlot}), bigTriOverflowFrames={selfBigTriOvfFrames} (>256).");
             }
 
             swWall.Stop();
@@ -1093,8 +2150,14 @@ __kernel void gpu_radar_grid_wg(
             double hostCpuPct = wallMs > 0.1 ? (cpuDeltaMs / (wallMs * Math.Max(1, Environment.ProcessorCount))) * 100.0 : 0.0;
             return new RadarDispatchResult {
                 OutByCandFrame = outFlat,
+                ColBodyBlameCm2 = bodyBlameAgg,
+                DumpActiveDisp = dumpDisp,
+                HitOverflowFrames = hitOvfFrames,
+                SelfScratchOverflowFrames = selfScratchOvfFrames,
+                SelfBigTriOverflowFrames = selfBigTriOvfFrames,
                 SkinKernelMs = skinMs,
                 RadarKernelMs = radarMs,
+                SelfKernelMs = selfMs,
                 ReadMs = readMs,
                 WallMs = wallMs,
                 HostCpuPct = hostCpuPct,
@@ -1102,6 +2165,12 @@ __kernel void gpu_radar_grid_wg(
         } finally {
             if (bDisp != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bDisp);
             if (bOut != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bOut);
+            if (bHitRecs != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bHitRecs);
+            if (bHitCnts != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bHitCnts);
+            if (bColGeom != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bColGeom);
+            if (bBodyBlame != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bBodyBlame);
+            if (bSelfScratch != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bSelfScratch);
+            if (bDummy != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bDummy);
         }
     }
 
@@ -1110,164 +2179,20 @@ __kernel void gpu_radar_grid_wg(
         ClothQaGpuBatch.GpuFloat4[] allSimPosByCandFrame, // [nC * nEvalFrames * numP]
         int nC, int lws, int chunkCands, bool dumpDispVerts)
     {
-        int nEf = pack.NEvalFrames;
-        int numP = pack.NumP;
-        int nActV = pack.NActiveV;
-        int nActT = pack.NActiveT;
-        int cChunk = Math.Clamp(chunkCands, 1, Math.Max(1, nC));
-        // Cap per-chunk dispVerts scratch to ~280 MB so even huge skirts never OOM
-        long maxChunkCF = Math.Max(1, (280L * 1024 * 1024) / Math.Max(16, (long)nActV * 16));
-        if ((long)cChunk * nEf > maxChunkCF) {
-            cChunk = Math.Max(1, (int)(maxChunkCF / Math.Max(1, nEf)));
-        }
-
-        var outFlat = new GpuFrameRadarOut[nC * nEf];
-        ClothQaGpuBatch.GpuFloat4[] dumpDisp = dumpDispVerts ? new ClothQaGpuBatch.GpuFloat4[(long)nC * nEf * nActV] : null;
-
-        var proc = Process.GetCurrentProcess();
-        var cpu0 = proc.TotalProcessorTime;
-        var swWall = Stopwatch.StartNew();
-
-        double writeMs = 0, skinMs = 0, radarMs = 0, readMs = 0;
-        IntPtr bSim = IntPtr.Zero, bDisp = IntPtr.Zero, bOut = IntPtr.Zero;
+        var swW = Stopwatch.StartNew();
+        IntPtr bSim = ClothQaGpuBatch.Cl.CreateBufferFromArray(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_ONLY, allSimPosByCandFrame);
+        swW.Stop();
         try {
-            bSim = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_ONLY, (nuint)((long)cChunk * nEf * numP * 16));
-            bDisp = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_READ_WRITE, (nuint)((long)cChunk * nEf * Math.Max(1, nActV) * 16));
-            bOut = ClothQaGpuBatch.Cl.CreateEmptyBuffer(dev.Context, ClothQaGpuBatch.Cl.MEM_WRITE_ONLY, (nuint)((long)cChunk * nEf * Marshal.SizeOf<GpuFrameRadarOut>()));
-
-            nuint ptrSz = (nuint)IntPtr.Size;
-            ulong skinLmemBytes = (ulong)(3 * numP) * 4UL;
-            ulong radarLmemBytes = (ulong)lws * 4UL;
-
-            var sw = new Stopwatch();
-            var chunkSimBuf = new ClothQaGpuBatch.GpuFloat4[(long)cChunk * nEf * numP];
-            var chunkOutBuf = new GpuFrameRadarOut[cChunk * nEf];
-            ClothQaGpuBatch.GpuFloat4[] chunkDispBuf = dumpDispVerts ? new ClothQaGpuBatch.GpuFloat4[(long)cChunk * nEf * nActV] : null;
-
-            for (int cStart = 0; cStart < nC; cStart += cChunk) {
-                int curC = Math.Min(cChunk, nC - cStart);
-                int totalCF = curC * nEf;
-
-                // 1. Upload this chunk's simulated particles (in real Step 2 pipeline, already resident in VRAM from Kernel 1!)
-                sw.Restart();
-                long elems = (long)curC * nEf * numP;
-                Array.Copy(allSimPosByCandFrame, (long)cStart * nEf * numP, chunkSimBuf, 0, elems);
-                nuint bytes = (nuint)(elems * 16);
-                var h = GCHandle.Alloc(chunkSimBuf, GCHandleType.Pinned);
-                try {
-                    ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueWriteBuffer(dev.Queue, bSim, 1, 0, bytes, h.AddrOfPinnedObject(), 0, IntPtr.Zero, IntPtr.Zero), "wrSimPos");
-                } finally { h.Free(); }
-                sw.Stop();
-                writeMs += sw.Elapsed.TotalMilliseconds;
-
-                // 2. Kernel 2a: OP[3] Display Mesh Skinning
-                IntPtr ks = kp.KernelSkin;
-                int v;
-                v = curC; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 0, 4, ref v), "ks0");
-                v = nEf; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 1, 4, ref v), "ks1");
-                v = numP; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 2, 4, ref v), "ks2");
-                v = nActV; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 3, 4, ref v), "ks3");
-                v = pack.IgnoreNormScale; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 4, 4, ref v), "ks4");
-                v = 0; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 5, 4, ref v), "ks5_off");
-                IntPtr b;
-                b = pack.BufSimTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 6, ptrSz, ref b), "ks6");
-                b = pack.BufOp3Verts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 7, ptrSz, ref b), "ks7");
-                b = pack.BufEvalInvRoot; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 8, ptrSz, ref b), "ks8");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 9, ptrSz, ref bSim), "ks9");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(ks, 10, ptrSz, ref bDisp), "ks10");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArgNull(ks, 11, (nuint)skinLmemBytes, IntPtr.Zero), "ks11");
-
-                var gws = new[] { (nuint)((long)totalCF * lws) };
-                var lwsArr = new[] { (nuint)lws };
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueNDRangeKernel(dev.Queue, ks, 1, IntPtr.Zero, gws, lwsArr, 0, IntPtr.Zero, out IntPtr evSkin), "enqSkin");
-
-                // 3. Kernel 2b: Dual-Track CSR Uniform Grid Radar
-                IntPtr kr = kp.KernelRadar;
-                v = curC; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 0, 4, ref v), "kr0");
-                v = nEf; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 1, 4, ref v), "kr1");
-                v = nActV; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 2, 4, ref v), "kr2");
-                v = nActT; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 3, 4, ref v), "kr3");
-                v = pack.BodyTrack.NumVertsPerFrame; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 4, 4, ref v), "kr4");
-                v = pack.ClothTrack.NumVertsPerFrame; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 5, 4, ref v), "kr5");
-                v = pack.HasBgCloth ? 1 : 0; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 6, 4, ref v), "kr6");
-                b = pack.BufActiveTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 7, ptrSz, ref b), "kr7");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 8, ptrSz, ref bDisp), "kr8");
-                b = pack.BufEvalPelvis; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 9, ptrSz, ref b), "kr9");
-                b = pack.BodyTrack.BufHeaders; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 10, ptrSz, ref b), "kr10");
-                b = pack.BodyTrack.BufCellOffsets; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 11, ptrSz, ref b), "kr11");
-                b = pack.BodyTrack.BufCellTriIdx; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 12, ptrSz, ref b), "kr12");
-                b = pack.BodyTrack.BufUniqueTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 13, ptrSz, ref b), "kr13");
-                b = pack.BodyTrack.BufEvalVerts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 14, ptrSz, ref b), "kr14");
-                b = pack.ClothTrack.BufHeaders; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 15, ptrSz, ref b), "kr15");
-                b = pack.ClothTrack.BufCellOffsets; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 16, ptrSz, ref b), "kr16");
-                b = pack.ClothTrack.BufCellTriIdx; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 17, ptrSz, ref b), "kr17");
-                b = pack.ClothTrack.BufUniqueTris; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 18, ptrSz, ref b), "kr18");
-                b = pack.ClothTrack.BufEvalVerts; ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 19, ptrSz, ref b), "kr19");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArg(kr, 20, ptrSz, ref bOut), "kr20");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clSetKernelArgNull(kr, 21, (nuint)radarLmemBytes, IntPtr.Zero), "kr21");
-
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueNDRangeKernel(dev.Queue, kr, 1, IntPtr.Zero, gws, lwsArr, 0, IntPtr.Zero, out IntPtr evRadar), "enqRadar");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clWaitForEvents(2, new[] { evSkin, evRadar }), "waitRadar");
-
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clGetEventProfilingInfo(evSkin, ClothQaGpuBatch.Cl.PROFILING_COMMAND_START, 8, out ulong s0, out _), "ps0");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clGetEventProfilingInfo(evSkin, ClothQaGpuBatch.Cl.PROFILING_COMMAND_END, 8, out ulong s1, out _), "ps1");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clGetEventProfilingInfo(evRadar, ClothQaGpuBatch.Cl.PROFILING_COMMAND_START, 8, out ulong r0, out _), "pr0");
-                ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clGetEventProfilingInfo(evRadar, ClothQaGpuBatch.Cl.PROFILING_COMMAND_END, 8, out ulong r1, out _), "pr1");
-                skinMs += (s1 >= s0 ? (s1 - s0) : 0UL) / 1e6;
-                radarMs += (r1 >= r0 ? (r1 - r0) : 0UL) / 1e6;
-                ClothQaGpuBatch.Cl.clReleaseEvent(evSkin);
-                ClothQaGpuBatch.Cl.clReleaseEvent(evRadar);
-
-                // 4. Read back compact FrameRadarOut (32 B / frame -> < 0.3 ms!)
-                sw.Restart();
-                var hOut = GCHandle.Alloc(chunkOutBuf, GCHandleType.Pinned);
-                try {
-                    ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueReadBuffer(dev.Queue, bOut, 1, 0, (nuint)((long)totalCF * Marshal.SizeOf<GpuFrameRadarOut>()), hOut.AddrOfPinnedObject(), 0, IntPtr.Zero, IntPtr.Zero), "rdRadar");
-                } finally { hOut.Free(); }
-
-                // Transpose back from (ef * curC + localCid) -> ((cStart + localCid) * nEf + ef)
-                for (int ef = 0; ef < nEf; ef++) {
-                    int efOff = ef * curC;
-                    for (int lc = 0; lc < curC; lc++) {
-                        outFlat[(cStart + lc) * nEf + ef] = chunkOutBuf[efOff + lc];
-                    }
-                }
-
-                if (dumpDispVerts) {
-                    var hD = GCHandle.Alloc(chunkDispBuf, GCHandleType.Pinned);
-                    try {
-                        ClothQaGpuBatch.Cl.Check(ClothQaGpuBatch.Cl.clEnqueueReadBuffer(dev.Queue, bDisp, 1, 0, (nuint)((long)totalCF * nActV * 16), hD.AddrOfPinnedObject(), 0, IntPtr.Zero, IntPtr.Zero), "rdDisp");
-                    } finally { hD.Free(); }
-                    for (int ef = 0; ef < nEf; ef++) {
-                        for (int lc = 0; lc < curC; lc++) {
-                            long src = ((long)ef * curC + lc) * nActV;
-                            long dst = ((long)(cStart + lc) * nEf + ef) * nActV;
-                            Array.Copy(chunkDispBuf, src, dumpDisp, dst, nActV);
-                        }
-                    }
-                }
-                sw.Stop();
-                readMs += sw.Elapsed.TotalMilliseconds;
-            }
-
-            swWall.Stop();
-            double wallMs = swWall.Elapsed.TotalMilliseconds;
-            double cpuDeltaMs = (proc.TotalProcessorTime - cpu0).TotalMilliseconds;
-            double hostCpuPct = wallMs > 0.1 ? (cpuDeltaMs / (wallMs * Math.Max(1, Environment.ProcessorCount))) * 100.0 : 0.0;
-            return new RadarDispatchResult {
-                OutByCandFrame = outFlat,
-                DumpActiveDisp = dumpDisp,
-                WriteMs = writeMs,
-                SkinKernelMs = skinMs,
-                RadarKernelMs = radarMs,
-                ReadMs = readMs,
-                WallMs = wallMs,
-                HostCpuPct = hostCpuPct,
-            };
+            var res = DispatchRadarFromDeviceSimPos(dev, kp, pack, bSim, nC, lws, chunkCands, new RadarDispatchOptions {
+                EnableSelfIntersection = false,
+                EnableDispMetrics = false,
+                DumpDispVerts = dumpDispVerts,
+            });
+            res.WriteMs = swW.Elapsed.TotalMilliseconds;
+            res.WallMs += res.WriteMs;
+            return res;
         } finally {
             if (bSim != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bSim);
-            if (bDisp != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bDisp);
-            if (bOut != IntPtr.Zero) ClothQaGpuBatch.Cl.clReleaseMemObject(bOut);
         }
     }
 

@@ -1,9 +1,23 @@
-﻿# Build standalone ClothQaRunner.exe (net10.0) directly via installed .NET SDK Roslyn + AppHost (zero NuGet / zero DSAnimStudio needed)
+﻿# Build standalone ClothQaRunner.exe (net10.0) directly via installed .NET SDK Roslyn + AppHost (zero NuGet needed)
 param(
     [string]$SmithboxDir = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+# Microsoft.NET.HostModel.dll targets .NET 8+/10; auto-delegate to PowerShell 7 (pwsh) when invoked from Windows PowerShell 5.1 [Gemini-Web]
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    $pwshCmd = Get-Command pwsh -ErrorAction SilentlyContinue
+    if ($pwshCmd) {
+        $fwd = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+        if (-not [string]::IsNullOrWhiteSpace($SmithboxDir)) {
+            $fwd += @("-SmithboxDir", $SmithboxDir)
+        }
+        & $pwshCmd.Source @fwd
+        exit $LASTEXITCODE
+    }
+    throw "build_runner.ps1 requires PowerShell 7+ (pwsh) to load .NET 10 Microsoft.NET.HostModel.dll."
+}
 
 $projDir = $PSScriptRoot
 $qaDir = Split-Path -Parent $projDir
@@ -88,9 +102,11 @@ $rspLines.Add("`"$(Join-Path $projDir 'ClothQaAnimExtractor.cs')`"")
 $rspLines.Add("`"$(Join-Path $projDir 'HavokSplineDecoder.cs')`"")
 $rspLines.Add("`"$(Join-Path $projDir 'ClothQaRadar.cs')`"")
 $rspLines.Add("`"$(Join-Path $projDir 'ClothQaValidator.cs')`"")
+$rspLines.Add("`"$(Join-Path $projDir 'ClothQaStructureAudit.cs')`"")
 $rspLines.Add("`"$(Join-Path $projDir 'ClothQaBatchEval.cs')`"")
 $rspLines.Add("`"$(Join-Path $projDir 'ClothQaGpuBatch.cs')`"")
 $rspLines.Add("`"$(Join-Path $projDir 'ClothQaGpuRadar.cs')`"")
+$rspLines.Add("`"$(Join-Path $projDir 'ClothQaGpuVisScan.cs')`"")
 $rspLines.Add("`"$(Join-Path $projDir 'ClothQaGpuPipeline.cs')`"")
 $rspLines.Add("`"$(Join-Path $projDir 'ClothQaHkxWriter.cs')`"")
 $rspLines.Add("`"$(Join-Path $qaDir 'ClothQaRunner.cs')`"")

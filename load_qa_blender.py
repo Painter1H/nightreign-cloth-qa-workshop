@@ -1,16 +1,15 @@
-"""Reusable Blender 5.x Cloth QA Workshop (v3.1.0: 16-Core Dual-Track Radar + RTX GPU Depth Overlay).
+"""Reusable Blender 5.x Cloth QA Workshop (v3.8.0: Havok 2018 + OpenCL 14-Cam + CMA-ES Auto-Opt).
 
 Features:
-- 1 + 4 native collapsible & drag-reorderable panels in N-sidebar ("Cloth QA"):
-    0 · 布料工坊 · 主控 (Status/Readout, Source Parts, Playback/Clip-Step/Speed, Viewport/Color Quick Bar, Eyedropper Focus + Single-Domain Toggle, Unified A/B Compare)
-    透视观察 (Heatmap Fine-Tune, 3-state Colliders +pR, LocalRange Needles, RTX GPU Dual-Track Clipping Overlay with Hardware Depth Test, Detailed Readout)
-    动作词典 (Built-in anim_dict.json + external JSON import + custom_dicts/ + .anibnd/.hkx auto-scan + manual ClothQaRunner.exe preview)
-    实时调参 (Authored Reference, Physics Switches/Sliders, Strict Manual Refresh Preview with Zero-Flicker Hot-Patch, Reset/Copy)
-    游戏摄像机 (QA_GameCam Presets Toggle & Distance/Pitch/Yaw/TargetZ/FOV/Follow)
+- 4 top-level panels + 4 default-collapsed sub-panels in N-sidebar ("Cloth QA"), implemented in qa_ui_panels.py:
+    1 · 看片主控 (+ 折叠子面板: 环境与历史缓存)
+    2 · 动作试播 (+ 折叠子面板: 词典管理)
+    3 · 视角与穿模排错 (7 游戏视角预设 + 穿模高亮/遮挡方式/体检权重 + 14 机位 Top 5)
+    4 · AI 成果验收 (+ 折叠子面板: 手动微调物理 / 本地发起炼丹)
 - Full plain-language Simplified Chinese tooltips for every property, enum option, and operator.
 - Official Blender eyedropper PointerProperty for clicking any cloth part in 3D Viewport to isolate & dim others.
 - Intuitive playback speed slider (0.05x ~ 2.0x) + quick preset buttons + play/pause & frame step.
-- Third-person game camera (QA_GameCam) anchored to pelvis_pos.f32 + GPU hardware depth-tested dual-track clipping overlay (Track A cloth-vs-body deep red, Track B cloth-vs-cloth orange-red).
+- Third-person game camera (QA_GameCam) anchored to pelvis_pos.f32 + GPU hardware depth-tested dual-track clipping overlay.
 
 Blender 5.2 MCP Safety Rules:
 - SOLID shading vertex color_type MUST be "VERTEX" (never "ATTRIBUTE").
@@ -40,13 +39,52 @@ from bpy_extras.view3d_utils import location_3d_to_region_2d
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from mathutils import Vector, Matrix
 
+import importlib
+
+class _DictHostProxy:
+    """Dynamic proxy over globals() when load_qa_blender runs via exec() / Text Editor (__main__)."""
+
+    def __init__(self, ns: dict):
+        object.__setattr__(self, "_ns", ns)
+
+    def __getattr__(self, name: str):
+        ns = object.__getattribute__(self, "_ns")
+        if name in ns:
+            return ns[name]
+        raise AttributeError(f"load_qa_blender host has no attribute '{name}'")
+
+
 try:
     from . import gpu_visibility_scan as _vis_scan_mod
+    from . import qa_ui_panels as _ui_panels_mod
+    from . import qa_viewport_overlay as _overlay_mod
+    from . import qa_multi_compare as _multi_cmp_mod
 except ImportError:
     _this_dir = str(Path(__file__).resolve().parent)
     if _this_dir not in sys.path:
         sys.path.insert(0, _this_dir)
     import gpu_visibility_scan as _vis_scan_mod
+    import qa_ui_panels as _ui_panels_mod
+    import qa_viewport_overlay as _overlay_mod
+    import qa_multi_compare as _multi_cmp_mod
+
+try:
+    _ui_panels_mod = importlib.reload(_ui_panels_mod)
+    _overlay_mod = importlib.reload(_overlay_mod)
+    _multi_cmp_mod = importlib.reload(_multi_cmp_mod)
+except Exception:
+    pass
+
+
+def _bind_ui_host() -> None:
+    if __name__ == "__main__":
+        _ui_panels_mod.bind_host(_DictHostProxy(globals()))
+    else:
+        mod = sys.modules.get(__name__)
+        _ui_panels_mod.bind_host(mod if mod is not None else _DictHostProxy(globals()))
+
+
+_bind_ui_host()
 
 # Tool & dictionary paths (updated dynamically via configure_extension_paths() when running as Blender Extension)
 _TOOL_DIR = Path(__file__).resolve().parent
@@ -64,6 +102,67 @@ _EXT_PACKAGE: str = ""
 _USER_DATA_DIR: Path | None = None
 _ENV_PROBE_CACHE: dict | None = None
 _ENV_PROBE_TS: float = 0.0
+
+# Disk vs Memory version mismatch guard (v3.6.0) [Antigravity]
+def _read_manifest_version_from_dir(folder: Path) -> str:
+    mf = folder / "blender_manifest.toml"
+    if not mf.is_file():
+        return ""
+    try:
+        txt = mf.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', txt)
+        return m.group(1).strip() if m else ""
+    except Exception:
+        return ""
+
+
+def _snapshot_module_sigs(folder: Path) -> dict[str, tuple[int, int]]:
+    sigs: dict[str, tuple[int, int]] = {}
+    for rel in (
+        "blender_manifest.toml",
+        "load_qa_blender.py",
+        "qa_ui_panels.py",
+        "qa_viewport_overlay.py",
+        "qa_multi_compare.py",
+        "cloth_opt_engine.py",
+        "cloth_opt_workflows.py",
+        "bin/ClothQaRunner.exe",
+        "bin/ClothQaRunner.dll",
+    ):
+        p = folder / rel
+        if p.is_file():
+            try:
+                st = p.stat()
+                sigs[rel] = (int(st.st_mtime_ns), int(st.st_size))
+            except Exception:
+                pass
+    return sigs
+
+
+_LOADED_VERSION: str = _read_manifest_version_from_dir(_TOOL_DIR) or "3.8.1"
+_LOADED_FILE_SIGS: dict[str, tuple[int, int]] = _snapshot_module_sigs(_TOOL_DIR)
+_DISK_MISMATCH_CACHE: str = ""
+_DISK_MISMATCH_TS: float = 0.0
+
+
+def _check_disk_version_mismatch() -> str:
+    """Throttled (5s) check comparing loaded in-memory plugin version/files against disk."""
+    global _DISK_MISMATCH_CACHE, _DISK_MISMATCH_TS
+    now = time.monotonic()
+    if (now - _DISK_MISMATCH_TS) < 5.0:
+        return _DISK_MISMATCH_CACHE
+    _DISK_MISMATCH_TS = now
+    disk_ver = _read_manifest_version_from_dir(_TOOL_DIR)
+    if disk_ver and _LOADED_VERSION and disk_ver != _LOADED_VERSION:
+        _DISK_MISMATCH_CACHE = f"磁盘插件已更新（内存 v{_LOADED_VERSION} ≠ 磁盘 v{disk_ver}），请重启 Blender 后操作"
+        return _DISK_MISMATCH_CACHE
+    cur_sigs = _snapshot_module_sigs(_TOOL_DIR)
+    changed = [k for k, v in cur_sigs.items() if k in _LOADED_FILE_SIGS and _LOADED_FILE_SIGS[k] != v]
+    if changed:
+        _DISK_MISMATCH_CACHE = f"插件文件已在磁盘更新（{', '.join(changed[:2])}），请重启 Blender 生效"
+        return _DISK_MISMATCH_CACHE
+    _DISK_MISMATCH_CACHE = ""
+    return ""
 
 
 def invalidate_env_cache():
@@ -94,6 +193,16 @@ def _get_smithbox_dir() -> Path | None:
                 return p
             if (p / "Havok.hk2018.dll").is_file() and p.name.lower() == "libs":
                 return p.parent
+        # Compat fallback: infer Smithbox root from legacy libs_dir / res_dir overrides # [Antigravity]
+        p_libs = _clean_path(getattr(prefs, "libs_dir", ""))
+        if p_libs is not None:
+            if (p_libs / "Havok.hk2018.dll").is_file() and (p_libs.parent / "Libs" / "Havok.hk2018.dll").is_file():
+                return p_libs.parent
+            if (p_libs / "Libs" / "Havok.hk2018.dll").is_file():
+                return p_libs
+        p_res = _clean_path(getattr(prefs, "res_dir", ""))
+        if p_res is not None and (p_res.parent / "Libs" / "Havok.hk2018.dll").is_file():
+            return p_res.parent
     env_sb = os.environ.get("SMITHBOX_DIR", "").strip().strip('"')
     if env_sb:
         p = Path(env_sb)
@@ -124,6 +233,7 @@ def configure_extension_paths(package_name: str, addon_dir: str | Path, user_dat
     """Configure runtime directories when loaded as a Blender 4.2+/5.x Extension."""
     global _EXT_PACKAGE, _TOOL_DIR, _RUNNER_EXE, _RADAR_PY, _BUILTIN_DICT
     global _CUSTOM_DICTS_DIR, _IMPORTED_LIST_FILE, _LIVE_CACHE_DIR, _TUNE_CACHE_DIR, _USER_DATA_DIR
+    global _LOADED_VERSION, _LOADED_FILE_SIGS, _DISK_MISMATCH_CACHE, _DISK_MISMATCH_TS
 
     _EXT_PACKAGE = str(package_name or "")
     base = Path(addon_dir).resolve()
@@ -131,6 +241,10 @@ def configure_extension_paths(package_name: str, addon_dir: str | Path, user_dat
     _RUNNER_EXE = base / "bin" / "ClothQaRunner.exe"
     _RADAR_PY = base / "run_contact_radar.py"
     _BUILTIN_DICT = base / "anim_dict.json"
+    _LOADED_VERSION = _read_manifest_version_from_dir(base) or _LOADED_VERSION
+    _LOADED_FILE_SIGS = _snapshot_module_sigs(base)
+    _DISK_MISMATCH_CACHE = ""
+    _DISK_MISMATCH_TS = 0.0
 
     if user_data_dir is not None:
         udir = Path(user_data_dir).resolve()
@@ -471,6 +585,72 @@ _WM_TUNE_KEYS: tuple[str, ...] = (
     "qa_tune_focus_only",
 )
 
+_WM_ALL_PROP_KEYS: tuple[str, ...] = _WM_TUNE_KEYS + (
+    "qa_opt_run_select",
+    "qa_opt_chain_select",
+    "qa_opt_chain_mode",
+    "qa_opt_chain_domains",
+    "qa_opt_chain_calibrate",
+    "qa_opt_stage1_vis_cams",
+    "qa_opt_exam_select",
+    "qa_opt_profile_select",
+    "qa_opt_stage1_backend",
+    "qa_opt_trials",
+    "qa_opt_rounds",
+    "qa_opt_use_gpu",
+    "qa_opt_colliders",
+    "qa_ui_show_observe_adv",
+    "qa_opt_simple_tier",
+    "qa_multi_parts_2",
+    "qa_multi_parts_3",
+    "qa_multi_parts_4",
+)
+
+_SCENE_ALL_PROP_KEYS: tuple[str, ...] = (
+    "qa_play_speed",
+    "qa_focus_object",
+    "qa_color_mode",
+    "qa_heatmap_target",
+    "qa_strain_max_pct",
+    "qa_jitter_eps_mm",
+    "qa_show_colliders",
+    "qa_show_pr_shell",
+    "qa_hide_disabled_colliders",
+    "qa_only_active_colliders",
+    "qa_show_lr_needles",
+    "qa_lr_needles_all",
+    "qa_show_hits",
+    "qa_show_struct_audit",
+    "qa_show_hits_body",
+    "qa_show_hits_cloth",
+    "qa_ab_mode",
+    "qa_ab_offset",
+    "qa_ab_sync_overlays",
+    "qa_ab_show_badges",
+    "qa_multi_offset",
+    "qa_multi_show_badges",
+    "qa_gamecam_dist",
+    "qa_gamecam_pitch",
+    "qa_gamecam_yaw",
+    "qa_gamecam_target_z",
+    "qa_gamecam_fov",
+    "qa_gamecam_follow_char",
+    "qa_vis_filter_enabled",
+    "qa_vis_hidden_mode",
+    "qa_vis_use_gamecam",
+    "qa_vis_scan_preset",
+    "qa_vis_scan_auto_aim",
+    "qa_source_parts",
+    "qa_dict_mode",
+    "qa_dict_category",
+    "qa_dict_clip",
+    "qa_dict_preset",
+    "qa_dict_loops",
+    "qa_dict_run_radar",
+    "qa_state_session_id",
+    "qa_state_rev_id",
+)
+
 
 def _get_wm(context=None):
     if context is not None and getattr(context, "window_manager", None) is not None:
@@ -510,13 +690,9 @@ TUNE_TM_MODES = [
 ]
 
 TUNE_AB_PRESETS = [
-    ("OPT_CHAMPION", "炼丹冠军 vs 原文件", "A 版用当前第 5 面板所选的炼丹冠军参数（含碰撞体微调），B 版用未改动的原文件默认结果，避免误切回双版本皮肤包"),
     ("DUAL_PARTS", "双版本皮肤包（A vs B）", "A 版用顶部主控的皮肤包，B 版用下方指定的 B 版皮肤包（均按各自文件默认 _c.hkx 参数比对并列出全部配置差异）"),
+    ("OPT_CHAMPION", "炼丹冠军 vs 原文件", "A 版用当前「AI 成果验收」面板所选的炼丹冠军参数（含碰撞体微调），B 版用未改动的原文件默认结果，避免误切回双版本皮肤包"),
     ("TUNE_VS_BASE", "当前调参 vs 未调参", "A 版用你现在面板改好的参数，B 版用未调参的文件默认结果，直观看出这次调参改了多少毫米"),
-    ("TM_ON_OFF", "TransferMotion：开 vs 关", "A 版开启 TransferMotion（防迎风随动），B 版强制关闭，一眼看清奔跑迎风凹坑和后摆拖尾差异"),
-    ("TM_ROT_ON_OFF", "旋转随动：开 vs 关", "A 版开启 TransferMotion 旋转随动（急转防甩），B 版关闭旋转随动（平移随动完全一致），专看 180° 急转甩身与打结差异"),
-    ("COL_ON_OFF", "身体碰撞体：开 vs 关", "A 版开碰撞胶囊，B 版关碰撞胶囊，立刻找出是不是粗胶囊把布料顶翘或顶瘪"),
-    ("LR_ON_OFF", "LocalRange 限位：开 vs 关", "A 版开限位笼，B 版关限位笼，一眼判断是不是限位把布料锁成木板或挡不住穿模"),
 ]
 
 _AB_PRESET_SHORT_LABELS: dict[str, str] = {
@@ -542,16 +718,41 @@ _ANIM_DB: dict = {
     "sources": [],         # list[{path, name, kind, clips, presets}]
 }
 
-_CLOTH_CN_NAMES = {
-    "FK_Skirt": "长裙",
-    "FK_MidSkirt": "中裙",
-    "FK_RearCape": "后纱披风",
-    "FK_ShoulderCape": "肩披风",
-    "FK_Sleeve_L": "左垂袖",
-    "FK_Sleeve_R": "右垂袖",
-    "FK_Belt": "腰带",
-    "FK_Ponytail": "马尾",
-}
+def _cloth_cn_short(cname: str) -> str:
+    """Generic keyword-based Chinese short label for any character's MeshSim cloth domain. [Antigravity]"""
+    if not cname:
+        return ""
+    low = cname.lower()
+    side = ""
+    if low.endswith("_l") or low.endswith("-l") or "_left" in low or low.startswith("left_") or low.startswith("l_"):
+        side = "左"
+    elif low.endswith("_r") or low.endswith("-r") or "_right" in low or low.startswith("right_") or low.startswith("r_"):
+        side = "右"
+
+    if any(k in low for k in ("midskirt", "mid_skirt", "overskirt", "apron", "tasset", "tabard")):
+        return f"{side}中裙" if side else "中裙"
+    if any(k in low for k in ("underskirt", "inner_skirt", "innerskirt", "lining")):
+        return f"{side}内裙" if side else "内裙"
+    if any(k in low for k in ("skirt", "dress", "robe", "hakama")):
+        return f"{side}长裙" if side else "长裙"
+    if any(k in low for k in ("shoulder", "shawl", "capelet", "poncho", "collar", "stole")):
+        return f"{side}肩披风" if side else "肩披风"
+    if any(k in low for k in ("rearcape", "rear_cape", "backcape", "veil", "train")):
+        return f"{side}后纱披风" if side else "后纱披风"
+    if any(k in low for k in ("cape", "cloak", "mantle", "mant")):
+        return f"{side}披风" if side else "披风"
+    if any(k in low for k in ("sleeve", "cuff")):
+        return f"{side}垂袖" if side else "垂袖"
+    if any(k in low for k in ("ponytail", "braid", "twintail")):
+        return f"{side}马尾" if side else "马尾"
+    if any(k in low for k in ("hair", "bangs", "ahoge", "plume", "feather")):
+        return f"{side}发丝" if side else "发丝"
+    if any(k in low for k in ("belt", "sash", "waist")):
+        return f"{side}腰带" if side else "腰带"
+    if any(k in low for k in ("ribbon", "strap", "cord", "tassel", "scarf", "band")):
+        return f"{side}飘带" if side else "飘带"
+    return ""
+
 
 _HIT_PAIR_CN_NAMES = {
     "Skirt_vs_LegsShoes": "长裙 × 腿鞋",
@@ -598,7 +799,7 @@ _COLOR_LEGENDS = {
 
 
 def _cloth_label(cname: str) -> str:
-    cn = _CLOTH_CN_NAMES.get(cname, "")
+    cn = _cloth_cn_short(cname)
     return f"{cn} ({cname})" if cn else cname
 
 
@@ -607,10 +808,10 @@ def _pair_label(pname: str) -> str:
         return _HIT_PAIR_CN_NAMES[pname]
     if "_vs_" in pname:
         left, right = pname.split("_vs_", 1)
-        l_cn = _CLOTH_CN_NAMES.get(left, left)
+        l_cn = _cloth_cn_short(left) or left
         if right.lower() == "body":
             return f"{l_cn} × 身体"
-        r_cn = _CLOTH_CN_NAMES.get(right, right)
+        r_cn = _cloth_cn_short(right) or right
         return f"{l_cn} × {r_cn}"
     return pname
 
@@ -1051,6 +1252,11 @@ def _run_cloth_qa_exe(
     )
     if proc.returncode != 0:
         err_msg = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip().splitlines()[-1]
+        if any(k in err_msg for k in ("Havok.Core", "Havok.hk2018", "Andre.SoulsFormats")):
+            return False, (
+                "求解失败：未找到 Smithbox 依赖 DLL（请打开 编辑→偏好设置→插件→黑夜君临·布料可视化工坊 "
+                "填写 Smithbox 根目录；若刚升级插件请重启或重载插件）"
+            ), time.time() - t0  # [Antigravity]
         return False, f"求解失败：{err_msg}", time.time() - t0
 
     return True, "OK", time.time() - t0
@@ -1086,7 +1292,7 @@ def _on_tune_prop_change(self, context):
 
 
 def _short_parts_label(parts_path: str) -> str:
-    """Turn full .partsbnd.dcx path into a concise readable version tag like 'build_v27 · bd_m_5060'."""
+    """Turn full .partsbnd.dcx path into a concise readable version tag like 'v2 · bd_m_xxxx'."""
     if not parts_path or not str(parts_path).strip():
         return "（未指定）"
     p = Path(str(parts_path).strip())
@@ -1711,7 +1917,7 @@ def _build_ab_run_plan(
         rank_use = int(_OPT_ACTIVE_AB_RANK or 2)
         run, ch, oerr = _get_selected_opt_run_and_champ(wm, rank_use)
         if oerr or not ch or not run:
-            return False, oerr or "请先在第 5 面板选择有效的炼丹结果", {}
+            return False, oerr or "请先在「AI 成果验收」面板选择有效的炼丹结果", {}
         ov_a = _opt_overrides_to_cli_dict(ch.get("overrides"))
         ov_b = {}
         label_a = f"冠军#{rank_use} {ch.get('role_title', '')} ({ch.get('id', '')})"
@@ -1786,13 +1992,15 @@ def _build_ab_run_plan(
         ov_b["--colliders-enable"] = "0"
         label_a = "碰撞=开"
         label_b = "碰撞=关"
-    else:  # LR_ON_OFF
+    elif preset == "LR_ON_OFF":
         ov_a = dict(cur_ov)
         ov_a.pop("--lr-enable", None)
         ov_b = dict(cur_ov)
         ov_b["--lr-enable"] = "0"
         label_a = "限位=开"
         label_b = "限位=关"
+    else:
+        return False, f"当前 A/B 对比方案无效（{preset or '空'}），请在主控面板重新选择对比项", {}
 
     return True, "", {
         "preset": preset,
@@ -1828,6 +2036,8 @@ def _attach_ab_from_dir(
     nFb = int(meta_b["totalFrames"])
     warn = f"帧数不一致: A={nFa} vs B={nFb}" if nFb != nFa else ""
 
+    if state.get("multi_compare"):
+        _multi_cmp_mod.clear_multi_compare(None, scene, state)
     col_ab = _clear_ab_collection(scene, recreate=True)
 
     mats = state["mats"]
@@ -2012,7 +2222,7 @@ def _attach_ab_from_dir(
                 radii = [float(r) for i, r in enumerate(cl.get("particleRadii", [])) if not fixed_mask[i] and r > 0]
                 med_pr = float(np.median(radii)) if radii else 0.0
                 enabled_list = [bool(x) for x in cl.get("colliderEnabled", [True] * n_col)]
-                default_vis = a_col_by_cloth[cname]["default_vis"] if cname in a_col_by_cloth else (cname in {"FK_Skirt", "FK_ShoulderCape"})
+                default_vis = a_col_by_cloth[cname]["default_vis"] if cname in a_col_by_cloth else (len(ab_colliders) < 2)
                 raw_col_names = list(cl.get("colliderNames", [f"{cname}_Col{ci}" for ci in range(n_col)]))
                 col_grp_b = _create_collider_group_objs(
                     cname=cname,
@@ -2480,7 +2690,7 @@ def _get_ab_pending_mismatch(scene, state: dict, wm=None) -> str:
         return ""
     w = wm if wm is not None else _get_wm()
     cur_preset = str(ab.get("preset") or "")
-    sel_preset = str(getattr(w, "qa_tune_ab_preset", "TUNE_VS_BASE") or "") if w is not None else ""
+    sel_preset = str(getattr(w, "qa_tune_ab_preset", "") or "DUAL_PARTS") if w is not None else ""
     if cur_preset and sel_preset and sel_preset != cur_preset:
         cur_lbl = _AB_PRESET_SHORT_LABELS.get(cur_preset, cur_preset)
         sel_lbl = _AB_PRESET_SHORT_LABELS.get(sel_preset, sel_preset)
@@ -2500,7 +2710,7 @@ def _get_ab_pending_mismatch(scene, state: dict, wm=None) -> str:
         if cur_run_key and sel_run_key and sel_run_key != "__NONE__" and sel_run_key != cur_run_key:
             return "已改选另一份炼丹结果，点按钮更新冠军 A/B"
         if state.get("tune_dirty"):
-            return "滑条已微调，点按钮刷新 A/B（或回第5面板重选冠军）"
+            return "滑条已微调，点按钮刷新 A/B（或到「AI 成果验收」重选冠军）"
         return ""
     if cur_preset == "TUNE_VS_BASE" and sel_preset == "TUNE_VS_BASE" and state.get("tune_dirty"):
         return "调参已改动，点按钮更新 A/B 对比"
@@ -2522,13 +2732,13 @@ _QA_MAT_SPECS: dict[str, tuple[str, tuple[float, float, float], float, float, fl
     "arm":          ("QA_Arms",         (0.96, 0.44, 0.12), 0.45, 1.0,  0.0),
     "body":         ("QA_Body",         (0.32, 0.34, 0.38), 0.60, 1.0,  0.0),
     "hair":         ("QA_Hair",         (0.84, 0.85, 0.88), 0.50, 1.0,  0.0),
-    "skirt":        ("QA_FK_Skirt",     (0.14, 0.36, 0.86), 0.55, 1.0,  0.0),
-    "rearcape":     ("QA_FK_RearCape",  (0.08, 0.78, 0.72), 0.55, 1.0,  0.0),
-    "shcape":       ("QA_FK_ShCape",    (0.62, 0.22, 0.86), 0.55, 1.0,  0.0),
-    "midskirt":     ("QA_FK_MidSkirt",  (0.42, 0.46, 0.74), 0.55, 1.0,  0.0),
-    "sleeve":       ("QA_FK_Sleeve",    (0.28, 0.52, 0.68), 0.55, 1.0,  0.0),
-    "belt":         ("QA_FK_Belt",      (0.75, 0.62, 0.25), 0.55, 1.0,  0.0),
-    "ponytail":     ("QA_FK_Ponytail",  (0.88, 0.68, 0.32), 0.50, 1.0,  0.0),
+    "skirt":        ("QA_Cloth_Skirt",     (0.14, 0.36, 0.86), 0.55, 1.0,  0.0),
+    "rearcape":     ("QA_Cloth_RearCape",  (0.08, 0.78, 0.72), 0.55, 1.0,  0.0),
+    "shcape":       ("QA_Cloth_ShCape",    (0.62, 0.22, 0.86), 0.55, 1.0,  0.0),
+    "midskirt":     ("QA_Cloth_MidSkirt",  (0.42, 0.46, 0.74), 0.55, 1.0,  0.0),
+    "sleeve":       ("QA_Cloth_Sleeve",    (0.28, 0.52, 0.68), 0.55, 1.0,  0.0),
+    "belt":         ("QA_Cloth_Belt",      (0.75, 0.62, 0.25), 0.55, 1.0,  0.0),
+    "ponytail":     ("QA_Cloth_Ponytail",  (0.88, 0.68, 0.32), 0.50, 1.0,  0.0),
     "focus_dim":    ("QA_Focus_Dim",    (0.42, 0.43, 0.46), 0.70, 0.26, 0.0),
     "body_dim":     ("QA_Body_Dim",     (0.26, 0.27, 0.30), 0.75, 0.35, 0.0),
     "simwire":      ("QA_SimWire",      (0.95, 0.95, 0.95), 0.50, 1.0,  0.0),
@@ -2890,23 +3100,33 @@ def _sync_collider_group_meshes(col_grp: dict, force: bool = False):
     col_grp["dims_pr"] = med_pr
 
 
+_CLOTH_PALETTE_KEYS = ("skirt", "rearcape", "shcape", "midskirt", "sleeve", "belt", "ponytail")
+
+
 def _pick_material(m_meta: dict, mats: dict):
-    cn = m_meta.get("clothName", "")
-    mat_name = m_meta.get("material", "").lower()
-    if cn == "FK_Skirt":
-        return mats["skirt"]
-    if cn == "FK_RearCape":
-        return mats["rearcape"]
-    if cn == "FK_ShoulderCape":
-        return mats["shcape"]
-    if cn == "FK_MidSkirt":
-        return mats["midskirt"]
-    if cn.startswith("FK_Sleeve"):
-        return mats["sleeve"]
-    if cn == "FK_Belt":
-        return mats["belt"]
-    if cn == "FK_Ponytail":
-        return mats["ponytail"]
+    """Generic keyword-based cloth/body material picker with deterministic palette fallback. [Antigravity]"""
+    cn = str(m_meta.get("clothName", "") or "")
+    cl = cn.lower()
+    mat_name = str(m_meta.get("material", "") or "").lower()
+    if cl:
+        if any(k in cl for k in ("midskirt", "mid_skirt", "overskirt", "apron", "tasset", "tabard")):
+            return mats["midskirt"]
+        if any(k in cl for k in ("skirt", "dress", "robe", "hakama")):
+            return mats["skirt"]
+        if any(k in cl for k in ("shoulder", "shawl", "capelet", "poncho", "collar", "stole")):
+            return mats["shcape"]
+        if any(k in cl for k in ("cape", "cloak", "mantle", "mant", "veil", "train")):
+            return mats["rearcape"]
+        if any(k in cl for k in ("sleeve", "cuff")):
+            return mats["sleeve"]
+        if any(k in cl for k in ("belt", "sash", "waist", "ribbon", "strap", "cord", "tassel", "scarf", "band")):
+            return mats["belt"]
+        if any(k in cl for k in ("ponytail", "braid", "hair", "plume", "feather", "tail")):
+            return mats["ponytail"]
+        if m_meta.get("isCloth"):
+            # Deterministic vibrant cloth color for arbitrary custom domain names (never fall back to dark body grey)
+            idx = sum((i + 1) * ord(ch) for i, ch in enumerate(cl)) % len(_CLOTH_PALETTE_KEYS)
+            return mats[_CLOTH_PALETTE_KEYS[idx]]
     if "skin" in mat_name or "hand" in mat_name:
         return mats["skin"]
     if "leg_op" in mat_name or "shoe" in mat_name:
@@ -3525,8 +3745,86 @@ def _rebuild_gpu_hit_batches(scene, state: dict, fr: int) -> dict:
     return stats
 
 
+def _draw_gpu_struct_audit_overlay(scene, state, r3d):
+    """POST_VIEW draw helper: live 3D highlight for Pre-Flight Structure Audit (OP[5] pins / sparse sim / long disp edges)."""
+    if not bool(getattr(scene, "qa_show_struct_audit", False)):
+        return
+    audits = state.get("structure_audits") or {}
+    if not audits:
+        return
+    focus = state.get("focus_cloth", "")
+    nF = int(state.get("totalFrames", 1))
+    fr = max(0, min(nF - 1, int(scene.frame_current)))
+
+    mesh_by_cloth = {m["clothName"]: m for m in state.get("meshes", []) if m.get("isCloth")}
+    sim_by_cloth = {s["name"]: s for s in state.get("sims", [])}
+
+    pin_pts = []
+    sim_line_pts = []
+    disp_line_pts = []
+    for cname, aud in audits.items():
+        if focus and cname != focus:
+            continue
+        if not isinstance(aud, dict):
+            continue
+        mrec = mesh_by_cloth.get(cname)
+        srec = sim_by_cloth.get(cname)
+        if mrec is not None:
+            vb = mrec["verts_bl"][fr]
+            nv = len(vb)
+            for vi in (aud.get("SuspectPinVertIndices") or []):
+                iv = int(vi)
+                if 0 <= iv < nv:
+                    pin_pts.append((float(vb[iv, 0]), float(vb[iv, 1]), float(vb[iv, 2])))
+            dpairs = aud.get("DispWarnEdgePairs") or []
+            for k in range(0, len(dpairs) - 1, 2):
+                ia, ib = int(dpairs[k]), int(dpairs[k + 1])
+                if 0 <= ia < nv and 0 <= ib < nv:
+                    disp_line_pts.append((float(vb[ia, 0]), float(vb[ia, 1]), float(vb[ia, 2])))
+                    disp_line_pts.append((float(vb[ib, 0]), float(vb[ib, 1]), float(vb[ib, 2])))
+        if srec is not None:
+            sb = srec["sim_verts_bl"][fr]
+            np_c = len(sb)
+            spairs = aud.get("SimWarnEdgePairs") or []
+            for k in range(0, len(spairs) - 1, 2):
+                ia, ib = int(spairs[k]), int(spairs[k + 1])
+                if 0 <= ia < np_c and 0 <= ib < np_c:
+                    sim_line_pts.append((float(sb[ia, 0]), float(sb[ia, 1]), float(sb[ia, 2])))
+                    sim_line_pts.append((float(sb[ib, 0]), float(sb[ib, 1]), float(sb[ib, 2])))
+
+    if not pin_pts and not sim_line_pts and not disp_line_pts:
+        return
+
+    shader_u = _get_gpu_2d_shader()
+    prev_depth = gpu.state.depth_test_get()
+    prev_blend = gpu.state.blend_get()
+    prev_lw = gpu.state.line_width_get()
+    prev_ps = gpu.state.point_size_get()
+    try:
+        gpu.state.depth_test_set("NONE")
+        gpu.state.blend_set("ALPHA")
+        shader_u.bind()
+        if sim_line_pts:
+            gpu.state.line_width_set(2.5)
+            shader_u.uniform_float("color", (1.0, 0.92, 0.08, 0.88))
+            batch_for_shader(shader_u, "LINES", {"pos": sim_line_pts}).draw(shader_u)
+        if disp_line_pts:
+            gpu.state.line_width_set(2.0)
+            shader_u.uniform_float("color", (1.0, 0.42, 0.04, 0.82))
+            batch_for_shader(shader_u, "LINES", {"pos": disp_line_pts}).draw(shader_u)
+        if pin_pts:
+            gpu.state.point_size_set(9.0)
+            shader_u.uniform_float("color", (1.0, 0.08, 0.88, 0.98))
+            batch_for_shader(shader_u, "POINTS", {"pos": pin_pts}).draw(shader_u)
+    finally:
+        gpu.state.depth_test_set(prev_depth)
+        gpu.state.blend_set(prev_blend)
+        gpu.state.line_width_set(prev_lw)
+        gpu.state.point_size_set(prev_ps)
+
+
 def _draw_gpu_hit_overlay():
-    """POST_VIEW draw callback: RTX hardware depth-tested dual-track clipping overlay (0 bpy.data writes)."""
+    """POST_VIEW draw callback: RTX hardware depth-tested dual-track clipping overlay + Pre-Flight Audit overlay."""
     try:
         ctx = bpy.context
         scene = getattr(ctx, "scene", None)
@@ -3535,9 +3833,16 @@ def _draw_gpu_hit_overlay():
         state = _QA_CACHE.get(scene.name)
         if not state:
             return
-        if not bool(getattr(scene, "qa_show_hits", True)):
-            return
         if int(state.get("session_id", 0)) > 0 and int(getattr(scene, "qa_state_session_id", 0)) != int(state.get("session_id", 0)):
+            return
+        r3d = getattr(ctx, "region_data", None)
+        if r3d is None:
+            return
+
+        if bool(getattr(scene, "qa_show_struct_audit", False)):
+            _draw_gpu_struct_audit_overlay(scene, state, r3d)
+
+        if not bool(getattr(scene, "qa_show_hits", True)):
             return
         entry = _GPU_BATCH_CACHE.get(scene.name)
         if not entry:
@@ -3545,10 +3850,6 @@ def _draw_gpu_hit_overlay():
         batch_body = entry.get("batch_body")
         batch_cloth = entry.get("batch_cloth")
         if batch_body is None and batch_cloth is None:
-            return
-
-        r3d = getattr(ctx, "region_data", None)
-        if r3d is None:
             return
         shader = _get_gpu_bias_shader()
         vp_mat = r3d.perspective_matrix
@@ -3631,114 +3932,25 @@ def _get_gpu_2d_shader():
 
 
 def _draw_ab_badges_2d():
-    """POST_PIXEL draw callback: always camera-facing crisp 'A' (blue) / 'B' (orange) badges above heads in SIDE_BY_SIDE."""
-    try:
-        ctx = bpy.context
-        scene = getattr(ctx, "scene", None)
-        if scene is None:
-            return
-        state = _QA_CACHE.get(scene.name)
-        if not state or not state.get("ab"):
-            return
-        if getattr(scene, "qa_ab_mode", "GHOST_ALPHA") != "SIDE_BY_SIDE":
-            return
-        if not bool(getattr(scene, "qa_ab_show_badges", True)):
-            return
-        if int(state.get("session_id", 0)) > 0 and int(getattr(scene, "qa_state_session_id", 0)) != int(state.get("session_id", 0)):
-            return
-
-        region = getattr(ctx, "region", None)
-        r3d = getattr(ctx, "region_data", None)
-        if region is None or r3d is None:
-            return
-
-        nF = int(state.get("totalFrames", 1))
-        fr = max(0, min(nF - 1, int(scene.frame_current)))
-        top_pos_arr = state.get("char_top_pos")
-        if top_pos_arr is not None and fr < len(top_pos_arr):
-            ax = float(top_pos_arr[fr, 0])
-            ay = float(top_pos_arr[fr, 1])
-            az = float(top_pos_arr[fr, 2]) + 0.18
-        else:
-            ax, ay = _get_gamecam_anchor_xy(state, fr)
-            az = 1.88
-        offset_x = float(getattr(scene, "qa_ab_offset", 1.15))
-
-        items = [
-            ("A", Vector((ax, ay, az)), (0.12, 0.46, 0.94, 0.92), (0.65, 0.85, 1.00, 0.95)),
-            ("B", Vector((ax + offset_x, ay, az)), (0.92, 0.46, 0.08, 0.92), (1.00, 0.84, 0.58, 0.95)),
-        ]
-        ui_scale = float(getattr(getattr(ctx.preferences, "system", None), "ui_scale", 1.0) or 1.0)
-        box_half = max(12.0, 14.0 * ui_scale)
-        font_px = max(14.0, 17.0 * ui_scale)
-        shader2d = _get_gpu_2d_shader()
-        prev_blend = gpu.state.blend_get()
-        try:
-            gpu.state.blend_set("ALPHA")
-            blf.size(0, font_px)
-            for label, pos3d, bg_rgba, border_rgba in items:
-                p2d = location_3d_to_region_2d(region, r3d, pos3d)
-                if p2d is None:
-                    continue
-                cx, cy = float(p2d.x), float(p2d.y)
-                if cx < -40 or cy < -40 or cx > region.width + 40 or cy > region.height + 40:
-                    continue
-                x0, x1 = cx - box_half, cx + box_half
-                y0, y1 = cy - box_half, cy + box_half
-                # Background fill
-                tris_bg = [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)]
-                shader2d.bind()
-                shader2d.uniform_float("color", bg_rgba)
-                batch_for_shader(shader2d, "TRIS", {"pos": tris_bg}).draw(shader2d)
-                # Crisp 1px border
-                lines_bd = [(x0, y0), (x1, y0), (x1, y0), (x1, y1), (x1, y1), (x0, y1), (x0, y1), (x0, y0)]
-                shader2d.uniform_float("color", border_rgba)
-                batch_for_shader(shader2d, "LINES", {"pos": lines_bd}).draw(shader2d)
-                # Centered letter facing viewer
-                tw, th = blf.dimensions(0, label)
-                tx = cx - tw * 0.5
-                ty = cy - th * 0.42
-                blf.color(0, 0.0, 0.0, 0.0, 0.65)
-                blf.position(0, tx + 1.0, ty - 1.0, 0.0)
-                blf.draw(0, label)
-                blf.color(0, 1.0, 1.0, 1.0, 1.0)
-                blf.position(0, tx, ty, 0.0)
-                blf.draw(0, label)
-        finally:
-            gpu.state.blend_set(prev_blend)
-    except Exception:
-        pass
+    """POST_PIXEL draw callback delegated to singleton qa_viewport_overlay module (v3.8.1). [Antigravity]"""
+    host = _DictHostProxy(globals()) if __name__ == "__main__" else (sys.modules.get(__name__) or _DictHostProxy(globals()))
+    _overlay_mod.draw_overhead_badges_2d(host)
 
 
 def _install_gpu_hit_handler():
     global _GPU_DRAW_HANDLE, _GPU_BADGE_HANDLE
-    _remove_gpu_hit_handler()
-    try:
-        _GPU_DRAW_HANDLE = bpy.types.SpaceView3D.draw_handler_add(_draw_gpu_hit_overlay, (), "WINDOW", "POST_VIEW")
-    except Exception as ex:
-        _GPU_DRAW_HANDLE = None
-        print(f"[ClothQA GPU] draw_handler_add failed: {ex}")
-    try:
-        _GPU_BADGE_HANDLE = bpy.types.SpaceView3D.draw_handler_add(_draw_ab_badges_2d, (), "WINDOW", "POST_PIXEL")
-    except Exception as ex:
-        _GPU_BADGE_HANDLE = None
-        print(f"[ClothQA GPU] badge draw_handler_add failed: {ex}")
+    _GPU_DRAW_HANDLE, _GPU_BADGE_HANDLE = _overlay_mod.install_handlers(
+        _draw_gpu_hit_overlay,
+        _draw_ab_badges_2d,
+        bpy_mod=bpy,
+    )
 
 
 def _remove_gpu_hit_handler():
     global _GPU_DRAW_HANDLE, _GPU_BADGE_HANDLE
-    if _GPU_DRAW_HANDLE is not None:
-        try:
-            bpy.types.SpaceView3D.draw_handler_remove(_GPU_DRAW_HANDLE, "WINDOW")
-        except Exception:
-            pass
-        _GPU_DRAW_HANDLE = None
-    if _GPU_BADGE_HANDLE is not None:
-        try:
-            bpy.types.SpaceView3D.draw_handler_remove(_GPU_BADGE_HANDLE, "WINDOW")
-        except Exception:
-            pass
-        _GPU_BADGE_HANDLE = None
+    _overlay_mod.remove_all_handlers(bpy_mod=bpy)
+    _GPU_DRAW_HANDLE = None
+    _GPU_BADGE_HANDLE = None
     _GPU_BATCH_CACHE.clear()
 
 
@@ -4366,6 +4578,11 @@ def _refresh_qa_scene(scene, force: bool = False):
                             pr_obj.color = (0.12, 0.85, 1.00, 1.0)
                             _set_mat_slot0(pr_obj, col_pr_mat)
 
+    # 5c. Update Multi-Compare full-domain side-by-side slots (v3.8.1) [Antigravity]
+    if state.get("multi_compare"):
+        _mc_host = _DictHostProxy(globals()) if __name__ == "__main__" else (sys.modules.get(__name__) or _DictHostProxy(globals()))
+        _multi_cmp_mod.refresh_multi_slots(scene, state, fr, force=force, host=_mc_host)
+
     # 6. Update dual-track GPU hardware depth-tested hit batches (zero CPU BVHTree/mesh rebuild!)
     gpu_stats = _rebuild_gpu_hit_batches(scene, state, fr)
     body_hit_faces = int(gpu_stats.get("body_faces", 0))
@@ -4502,6 +4719,23 @@ def _sync_state_after_undo_redo():
                 if not has_ab_objs:
                     state["ab"] = None
 
+        # 2b. Verify Multi-Compare objects still exist after Undo/Redo so stale arrays & badges are cleared cleanly [Antigravity]
+        mc = state.get("multi_compare")
+        if isinstance(mc, dict) and mc.get("slots"):
+            alive_slots = []
+            for slot in mc["slots"]:
+                has_slot_obj = any(
+                    bpy.data.objects.get(m["obj_name"]) is not None
+                    for m in slot.get("meshes", [])
+                )
+                if has_slot_obj:
+                    slot["last_frame"] = -1
+                    alive_slots.append(slot)
+            if alive_slots:
+                mc["slots"] = alive_slots
+            else:
+                state["multi_compare"] = None
+
         # 3. Reset transient color/GPU caches & force-refresh scene + viewport redraw
         for m in state.get("meshes", []):
             m["dim_attr_applied"] = False
@@ -4526,6 +4760,11 @@ def qa_on_undo_redo_post(_scene=None):
 
 @bpy.app.handlers.persistent
 def qa_on_load_post(_dummy=None):
+    # Reset cached 2D overlay GPU shader across File -> New / Open [Antigravity]
+    try:
+        _overlay_mod.reset_shader_cache()
+    except Exception:
+        pass
     # Clear stale cache when user opens a different .blend file
     for sname in list(_QA_CACHE.keys()):
         state = _QA_CACHE.get(sname)
@@ -4988,6 +5227,198 @@ class VIEW3D_OT_ClothQaJumpVisEvent(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _execute_dict_action_impl(
+    operator,
+    context,
+    clips_spec: str,
+    skel_path: str,
+    run_label: str,
+    preserve_ui: bool = True,
+):
+    global _DICT_LAST_STATUS
+    scene = context.scene
+    wm = context.window_manager
+    state = _QA_CACHE.get(scene.name)
+    parts_raw = (getattr(scene, "qa_source_parts", "") or "").strip()
+    parts_p = _clean_path(parts_raw)
+    parts_path = str(parts_p) if parts_p else ""
+    if not parts_path and state:
+        parts_path = state.get("source_parts", "")
+    if not parts_path or not Path(parts_path).is_file():
+        msg = "请先指定有效的皮肤包（.partsbnd.dcx）路径"
+        _DICT_LAST_STATUS = msg
+        operator.report({"ERROR"}, msg)
+        return {"CANCELLED"}
+
+    # Detect active A/B overlay & applied tuning overrides BEFORE clearing scene
+    prev_ab = state.get("ab") if state else None
+    prev_ab_mode = getattr(scene, "qa_ab_mode", "WIRE_OVERLAY")
+    prev_focus = state.get("focus_cloth", "") if state else ""
+    prev_tune_dirty = bool(state.get("tune_dirty", False)) if state else False
+    prev_active_ov = dict(state.get("active_cli_overrides") or {}) if state else {}
+    focus_only = bool(getattr(wm, "qa_tune_focus_only", True)) and bool(prev_focus)
+    ab_plan = None
+    ab_warn = ""
+    b_cloth_filter = ""
+    if prev_ab:
+        prev_preset = str(prev_ab.get("preset") or getattr(wm, "qa_tune_ab_preset", "") or "DUAL_PARTS")
+        if prev_ab.get("cli_ov_a") is not None and prev_ab.get("cli_ov_b") is not None:
+            if prev_preset == "DUAL_PARTS":
+                pb_clean = _clean_path(getattr(wm, "qa_source_parts_b", "")) or _clean_path(prev_ab.get("source_parts_b", ""))
+                if pb_clean and pb_clean.is_file():
+                    prev_pb_clean = _clean_path(prev_ab.get("source_parts_b", ""))
+                    pb_changed = (prev_pb_clean is None or pb_clean != prev_pb_clean)
+                    label_b = _short_parts_label(str(pb_clean)) if pb_changed else prev_ab.get("label_b", _short_parts_label(str(pb_clean)))
+                    ab_plan = {
+                        "preset": prev_preset,
+                        "parts_a": parts_path,
+                        "parts_b": str(pb_clean),
+                        "ov_a": dict(prev_ab["cli_ov_a"]),
+                        "ov_b": dict(prev_ab["cli_ov_b"]),
+                        "label_a": prev_ab.get("label_a", _short_parts_label(parts_path)),
+                        "label_b": label_b,
+                    }
+                else:
+                    ab_warn = "找不到 B 版皮肤包 (.partsbnd.dcx)"
+            else:
+                ab_plan = {
+                    "preset": prev_preset,
+                    "parts_a": parts_path,
+                    "parts_b": parts_path,
+                    "ov_a": dict(prev_ab["cli_ov_a"]),
+                    "ov_b": dict(prev_ab["cli_ov_b"]),
+                    "label_a": prev_ab.get("label_a", "A"),
+                    "label_b": prev_ab.get("label_b", "B"),
+                }
+        else:
+            ok_plan, plan_err, plan = _build_ab_run_plan(
+                parts_path,
+                prev_preset,
+                wm,
+                fallback_parts_b=str(prev_ab.get("source_parts_b", "") or ""),
+            )
+            if ok_plan:
+                if prev_active_ov and not plan["ov_a"]:
+                    plan["ov_a"] = dict(prev_active_ov)
+                ab_plan = plan
+            else:
+                ab_warn = plan_err
+        if ab_plan and focus_only and len(prev_ab.get("by_cloth", {})) == 1 and prev_focus in prev_ab.get("by_cloth", {}):
+            b_cloth_filter = prev_focus
+
+    run_ov_a = (ab_plan["ov_a"] or None) if ab_plan else (prev_active_ov or None)
+    run_radar = bool(getattr(scene, "qa_dict_run_radar", False))
+    live_dir = _get_live_cache_dir()
+    dir_b = _get_tune_cache_dir() / "dict_ab_b"
+    t_all = time.time()
+
+    ok_b, msg_b = False, ""
+    if ab_plan:
+        (ok, msg, elapsed), (ok_b, msg_b, _) = _run_cloth_qa_exe_pair(
+            dict(
+                parts_path=parts_path,
+                out_dir=live_dir,
+                clips_spec=clips_spec,
+                skel_path=skel_path,
+                overrides=run_ov_a,
+                run_radar=run_radar,
+            ),
+            dict(
+                parts_path=ab_plan["parts_b"],
+                out_dir=dir_b,
+                clips_spec=clips_spec,
+                skel_path=skel_path,
+                cloth_filter=b_cloth_filter,
+                skip_static=(not run_radar),
+                overrides=ab_plan["ov_b"] or None,
+                run_radar=run_radar,
+            ),
+        )
+    else:
+        ok, msg, elapsed = _run_cloth_qa_exe(
+            parts_path=parts_path,
+            out_dir=live_dir,
+            clips_spec=clips_spec,
+            skel_path=skel_path,
+            overrides=run_ov_a,
+            run_radar=run_radar,
+        )
+    if not ok:
+        _DICT_LAST_STATUS = msg
+        operator.report({"ERROR"}, msg)
+        return {"CANCELLED"}
+
+    res = load_qa_scene(
+        str(live_dir),
+        scene_name=scene.name or "ClothQA_Workshop",
+        save_blend_path="",
+        reset_file=True,
+        preserve_ui=preserve_ui,
+    )
+    new_state = _QA_CACHE.get(scene.name)
+    if new_state is not None:
+        new_state["active_cli_overrides"] = dict(run_ov_a) if run_ov_a else {}
+        new_state["tune_dirty"] = prev_tune_dirty
+
+    if ab_plan:
+        if ok_b and new_state is not None:
+            ok_pb, msg_pb, peak_mm = _attach_ab_from_dir(
+                scene,
+                new_state,
+                dir_b,
+                ab_plan["label_a"],
+                ab_plan["label_b"],
+                ab_mode=prev_ab_mode,
+                preset_id=ab_plan["preset"],
+                cli_ov_a=ab_plan["ov_a"],
+                cli_ov_b=ab_plan["ov_b"],
+            )
+            if ok_pb:
+                _record_qa_snapshot(scene, new_state, wm=wm, bump_rev=False)
+                total_dt = time.time() - t_all
+                _DICT_LAST_STATUS = f"已载入「{run_label}」并同步保留 A/B（{res['frames']}帧 · 最大差 {peak_mm:.1f}mm · {total_dt:.2f}s）"
+                operator.report({"INFO"}, _DICT_LAST_STATUS)
+                return {"FINISHED"}
+            ab_warn = f"B 版叠加失败：{msg_pb}"
+        elif not ok_b:
+            ab_warn = f"B 版同步计算失败：{msg_b}"
+
+    if ab_warn:
+        _DICT_LAST_STATUS = f"已载入「{run_label}」（{res['frames']}帧，A/B 未保留：{ab_warn}）"
+        operator.report({"WARNING"}, _DICT_LAST_STATUS)
+    else:
+        ov_tag = f" · {_format_overrides_summary(run_ov_a)}" if run_ov_a else ""
+        _DICT_LAST_STATUS = f"已载入「{run_label}」（{res['frames']}帧，耗时 {elapsed:.2f}s{ov_tag}）"
+        operator.report({"INFO"}, _DICT_LAST_STATUS)
+    return {"FINISHED"}
+
+
+def _resolve_selected_dict_clips(scene) -> tuple[str, str, str, str]:
+    """Single source of truth for resolving active dictionary action/preset into (clips_spec, skel_path, run_label, err_msg). [Antigravity]"""
+    mode = getattr(scene, "qa_dict_mode", "CLIP")
+    if mode == "PRESET":
+        pkey = getattr(scene, "qa_dict_preset", "")
+        prec = _ANIM_DB["presets_by_key"].get(pkey)
+        if not prec:
+            return "", "", "", "当前未选中有效的动作组合预设"
+        return str(prec["clips_spec"]), str(prec.get("skeleton_archive", "") or ""), str(prec["name"]), ""
+    ckey = getattr(scene, "qa_dict_clip", "")
+    crec = _ANIM_DB["clips_by_key"].get(ckey)
+    if not crec:
+        return "", "", "", "当前未选中有效动作"
+    loops = max(1, min(10, int(getattr(scene, "qa_dict_loops", 1))))
+    arc = crec.get("archive_resolved", "")
+    if arc.lower().endswith(".hkx"):
+        clips_spec = f"{arc}:{loops}"
+    elif arc:
+        clips_spec = f"{arc}|{crec['id']}:{loops}"
+    else:
+        clips_spec = f"{crec['id']}:{loops}"
+    skel_path = str(crec.get("skeleton_archive", "") or "")
+    run_label = f"{crec['cn_name']} ×{loops}"
+    return clips_spec, skel_path, run_label, ""
+
+
 class VIEW3D_OT_ClothQaRunDictAction(bpy.types.Operator):
     bl_idname = "cloth_qa.run_dict_action"
     bl_label = "运行并预览所选动作"
@@ -4995,187 +5426,19 @@ class VIEW3D_OT_ClothQaRunDictAction(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        global _DICT_LAST_STATUS
-        scene = context.scene
-        wm = context.window_manager
-        state = _QA_CACHE.get(scene.name)
-        parts_raw = (getattr(scene, "qa_source_parts", "") or "").strip()
-        parts_p = _clean_path(parts_raw)
-        parts_path = str(parts_p) if parts_p else ""
-        if not parts_path and state:
-            parts_path = state.get("source_parts", "")
-        if not parts_path or not Path(parts_path).is_file():
-            msg = "请先指定有效的皮肤包（.partsbnd.dcx）路径"
-            _DICT_LAST_STATUS = msg
-            self.report({"ERROR"}, msg)
+        clips_spec, skel_path, run_label, err_msg = _resolve_selected_dict_clips(context.scene)
+        if err_msg:
+            self.report({"ERROR"}, err_msg)
             return {"CANCELLED"}
 
-        mode = getattr(scene, "qa_dict_mode", "CLIP")
-        skel_path = ""
-        if mode == "PRESET":
-            pkey = getattr(scene, "qa_dict_preset", "")
-            prec = _ANIM_DB["presets_by_key"].get(pkey)
-            if not prec:
-                self.report({"ERROR"}, "当前未选中有效的动作组合预设")
-                return {"CANCELLED"}
-            clips_spec = prec["clips_spec"]
-            skel_path = prec.get("skeleton_archive", "")
-            run_label = prec["name"]
-        else:
-            ckey = getattr(scene, "qa_dict_clip", "")
-            crec = _ANIM_DB["clips_by_key"].get(ckey)
-            if not crec:
-                self.report({"ERROR"}, "当前未选中有效动作")
-                return {"CANCELLED"}
-            loops = max(1, min(10, int(getattr(scene, "qa_dict_loops", 1))))
-            arc = crec.get("archive_resolved", "")
-            if arc.lower().endswith(".hkx"):
-                clips_spec = f"{arc}:{loops}"
-            elif arc:
-                clips_spec = f"{arc}|{crec['id']}:{loops}"
-            else:
-                clips_spec = f"{crec['id']}:{loops}"
-            skel_path = crec.get("skeleton_archive", "")
-            run_label = f"{crec['cn_name']} ×{loops}"
-
-        # Detect active A/B overlay & applied tuning overrides BEFORE clearing scene
-        prev_ab = state.get("ab") if state else None
-        prev_ab_mode = getattr(scene, "qa_ab_mode", "WIRE_OVERLAY")
-        prev_focus = state.get("focus_cloth", "") if state else ""
-        prev_tune_dirty = bool(state.get("tune_dirty", False)) if state else False
-        prev_active_ov = dict(state.get("active_cli_overrides") or {}) if state else {}
-        focus_only = bool(getattr(wm, "qa_tune_focus_only", True)) and bool(prev_focus)
-        ab_plan = None
-        ab_warn = ""
-        b_cloth_filter = ""
-        if prev_ab:
-            prev_preset = str(prev_ab.get("preset") or getattr(wm, "qa_tune_ab_preset", "TUNE_VS_BASE") or "TUNE_VS_BASE")
-            if prev_ab.get("cli_ov_a") is not None and prev_ab.get("cli_ov_b") is not None:
-                if prev_preset == "DUAL_PARTS":
-                    pb_clean = _clean_path(prev_ab.get("source_parts_b", "")) or _clean_path(getattr(wm, "qa_source_parts_b", ""))
-                    if pb_clean and pb_clean.is_file():
-                        ab_plan = {
-                            "preset": prev_preset,
-                            "parts_a": parts_path,
-                            "parts_b": str(pb_clean),
-                            "ov_a": dict(prev_ab["cli_ov_a"]),
-                            "ov_b": dict(prev_ab["cli_ov_b"]),
-                            "label_a": prev_ab.get("label_a", _short_parts_label(parts_path)),
-                            "label_b": prev_ab.get("label_b", _short_parts_label(str(pb_clean))),
-                        }
-                    else:
-                        ab_warn = "找不到 B 版皮肤包 (.partsbnd.dcx)"
-                else:
-                    ab_plan = {
-                        "preset": prev_preset,
-                        "parts_a": parts_path,
-                        "parts_b": parts_path,
-                        "ov_a": dict(prev_ab["cli_ov_a"]),
-                        "ov_b": dict(prev_ab["cli_ov_b"]),
-                        "label_a": prev_ab.get("label_a", "A"),
-                        "label_b": prev_ab.get("label_b", "B"),
-                    }
-            else:
-                ok_plan, plan_err, plan = _build_ab_run_plan(
-                    parts_path,
-                    prev_preset,
-                    wm,
-                    fallback_parts_b=str(prev_ab.get("source_parts_b", "") or ""),
-                )
-                if ok_plan:
-                    if prev_active_ov and not plan["ov_a"]:
-                        plan["ov_a"] = dict(prev_active_ov)
-                    ab_plan = plan
-                else:
-                    ab_warn = plan_err
-            if ab_plan and focus_only and len(prev_ab.get("by_cloth", {})) == 1 and prev_focus in prev_ab.get("by_cloth", {}):
-                b_cloth_filter = prev_focus
-
-        run_ov_a = (ab_plan["ov_a"] or None) if ab_plan else (prev_active_ov or None)
-        run_radar = bool(getattr(scene, "qa_dict_run_radar", False))
-        live_dir = _get_live_cache_dir()
-        dir_b = _get_tune_cache_dir() / "dict_ab_b"
-        t_all = time.time()
-
-        ok_b, msg_b = False, ""
-        if ab_plan:
-            (ok, msg, elapsed), (ok_b, msg_b, _) = _run_cloth_qa_exe_pair(
-                dict(
-                    parts_path=parts_path,
-                    out_dir=live_dir,
-                    clips_spec=clips_spec,
-                    skel_path=skel_path,
-                    overrides=run_ov_a,
-                    run_radar=run_radar,
-                ),
-                dict(
-                    parts_path=ab_plan["parts_b"],
-                    out_dir=dir_b,
-                    clips_spec=clips_spec,
-                    skel_path=skel_path,
-                    cloth_filter=b_cloth_filter,
-                    skip_static=(not run_radar),
-                    overrides=ab_plan["ov_b"] or None,
-                    run_radar=run_radar,
-                ),
-            )
-        else:
-            ok, msg, elapsed = _run_cloth_qa_exe(
-                parts_path=parts_path,
-                out_dir=live_dir,
-                clips_spec=clips_spec,
-                skel_path=skel_path,
-                overrides=run_ov_a,
-                run_radar=run_radar,
-            )
-        if not ok:
-            _DICT_LAST_STATUS = msg
-            self.report({"ERROR"}, msg)
-            return {"CANCELLED"}
-
-        res = load_qa_scene(
-            str(live_dir),
-            scene_name=scene.name,
-            save_blend_path="",
-            reset_file=True,
+        return _execute_dict_action_impl(
+            self,
+            context,
+            clips_spec=clips_spec,
+            skel_path=skel_path,
+            run_label=run_label,
             preserve_ui=True,
         )
-        new_state = _QA_CACHE.get(scene.name)
-        if new_state is not None:
-            new_state["active_cli_overrides"] = dict(run_ov_a) if run_ov_a else {}
-            new_state["tune_dirty"] = prev_tune_dirty
-
-        if ab_plan:
-            if ok_b and new_state is not None:
-                ok_pb, msg_pb, peak_mm = _attach_ab_from_dir(
-                    scene,
-                    new_state,
-                    dir_b,
-                    ab_plan["label_a"],
-                    ab_plan["label_b"],
-                    ab_mode=prev_ab_mode,
-                    preset_id=ab_plan["preset"],
-                    cli_ov_a=ab_plan["ov_a"],
-                    cli_ov_b=ab_plan["ov_b"],
-                )
-                if ok_pb:
-                    _record_qa_snapshot(scene, new_state, wm=wm, bump_rev=False)
-                    total_dt = time.time() - t_all
-                    _DICT_LAST_STATUS = f"已载入「{run_label}」并同步保留 A/B（{res['frames']}帧 · 最大差 {peak_mm:.1f}mm · {total_dt:.2f}s）"
-                    self.report({"INFO"}, _DICT_LAST_STATUS)
-                    return {"FINISHED"}
-                ab_warn = f"B 版叠加失败：{msg_pb}"
-            elif not ok_b:
-                ab_warn = f"B 版同步计算失败：{msg_b}"
-
-        if ab_warn:
-            _DICT_LAST_STATUS = f"已载入「{run_label}」（{res['frames']}帧，A/B 未保留：{ab_warn}）"
-            self.report({"WARNING"}, _DICT_LAST_STATUS)
-        else:
-            ov_tag = f" · {_format_overrides_summary(run_ov_a)}" if run_ov_a else ""
-            _DICT_LAST_STATUS = f"已载入「{run_label}」（{res['frames']}帧，耗时 {elapsed:.2f}s{ov_tag}）"
-            self.report({"INFO"}, _DICT_LAST_STATUS)
-        return {"FINISHED"}
 
 
 class VIEW3D_OT_ClothQaReloadDicts(bpy.types.Operator):
@@ -5464,7 +5727,7 @@ class VIEW3D_OT_ClothQaTuneMakeAB(bpy.types.Operator):
             self.report({"ERROR"}, err)
             return {"CANCELLED"}
 
-        preset = getattr(wm, "qa_tune_ab_preset", "TUNE_VS_BASE")
+        preset = str(getattr(wm, "qa_tune_ab_preset", "") or "DUAL_PARTS")
         ok_plan, plan_err, plan = _build_ab_run_plan(parts_path, preset, wm)
         if not ok_plan:
             _TUNE_LAST_STATUS = plan_err
@@ -5801,7 +6064,7 @@ class VIEW3D_OT_ClothQaTuneCopyParams(bpy.types.Operator):
 class VIEW3D_OT_ClothQaQuickLaunch(bpy.types.Operator):
     bl_idname = "cloth_qa.quick_launch"
     bl_label = "一键快速试播"
-    bl_description = "用选好的 A 版皮肤包和动作组合套立刻跑一次布料物理仿真，并直接载入 3D 视口开始排查"
+    bl_description = "用选好的 A 版皮肤包和动作组合套立刻跑一次布料物理仿真，并直接载入 3D 视口开始排查；若当前已开启 A/B 对比，会自动同步重算并保留 B 版对比"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -5817,6 +6080,7 @@ class VIEW3D_OT_ClothQaQuickLaunch(bpy.types.Operator):
         prec = _ANIM_DB["presets_by_key"].get(pkey)
         if prec is None and _ANIM_DB["presets"]:
             prec = _ANIM_DB["presets"][0]
+
         if prec is not None:
             clips_spec = prec["clips_spec"]
             skel_path = prec.get("skeleton_archive", "")
@@ -5825,6 +6089,18 @@ class VIEW3D_OT_ClothQaQuickLaunch(bpy.types.Operator):
             clips_spec = "a000_020000:2,a000_023200:3,a000_027000:1,a000_050020:1"
             skel_path = ""
             run_label = "默认 4 动作"
+
+        # Single source of truth: whenever A/B compare is active, delegate directly to _execute_dict_action_impl
+        state = _QA_CACHE.get(scene.name)
+        if state and state.get("ab"):
+            return _execute_dict_action_impl(
+                self,
+                context,
+                clips_spec=clips_spec,
+                skel_path=skel_path,
+                run_label=run_label,
+                preserve_ui=True,
+            )
 
         live_dir = _get_live_cache_dir()
         run_radar = bool(getattr(scene, "qa_dict_run_radar", False))
@@ -5960,680 +6236,14 @@ def _get_viewport_shading_type(context) -> str:
     return "SOLID"
 
 
-class VIEW3D_PT_ClothQaHeader(bpy.types.Panel):
-    bl_label = "布料工坊 · 主控"
-    bl_idname = "VIEW3D_PT_ClothQaHeader"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Cloth QA"
-    bl_order = 0
-
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        wm = context.window_manager
-        state = _QA_CACHE.get(scene.name)
-
-        # 1. Status + Compact Live Readout + Target Parts Package (Global Prerequisite)
-        top = layout.box()
-        col_top = top.column(align=True)
-        if not state:
-            if not _ANIM_DB["categories"]:
-                _reload_anim_dicts()
-            env = check_runtime_env()
-            col_top.label(text="布料可视化工坊 v3.5.0 · 开箱即用", icon="OUTLINER_OB_ARMATURE")
-            env_ok = env["exe_ok"] and env["dotnet_ok"] and env["anim_ok"] and env["deps_ok"] and env["oodle_ok"] and env["res_ok"]
-            if env_ok:
-                gpu_tag = f" · OpenCL GPU 就绪" if env.get("opencl_ok") else " · CPU 多核"
-                col_top.label(text=f"核心环境就绪（{env['deps_mode']}{gpu_tag}）", icon="CHECKMARK")
-                if not env.get("optuna_ok"):
-                    col_top.label(text="提示：未装 Optuna（可去设置一键安装，不装也能用内置 NumPy 炼丹）", icon="INFO")
-            else:
-                missing = []
-                if not env["exe_ok"]:
-                    missing.append("求解器exe")
-                if not env["dotnet_ok"]:
-                    missing.append(".NET 10运行时")
-                if not env["deps_ok"] or not env["res_ok"]:
-                    missing.append("Smithbox目录")
-                if not env["oodle_ok"]:
-                    missing.append("游戏目录(oo2core_9)")
-                if not env["anim_ok"]:
-                    missing.append("动作库c0000")
-                col_top.label(text=f"待配置：{', '.join(missing)}", icon="ERROR")
-                if _EXT_PACKAGE:
-                    col_top.operator("cloth_qa.open_prefs", text="点此打开插件设置（含一键引导）", icon="PREFERENCES")
-
-            # Quick Single-Pack Launch
-            qbox = layout.box()
-            qbox.label(text="快速试播皮肤包", icon="PLAY")
-            qbox.prop(scene, "qa_source_parts", text="A版包")
-            pa = _clean_path(getattr(scene, "qa_source_parts", ""))
-            if pa:
-                qbox.label(text=f"A：{_short_parts_label(str(pa))}", icon="FILE_3D")
-            qbox.prop(scene, "qa_dict_preset", text="动作套")
-            qbox.prop(scene, "qa_dict_run_radar", text="计算穿模红三角")
-            row_q = qbox.row()
-            row_q.scale_y = 1.25
-            row_q.operator("cloth_qa.quick_launch", text="一键试播此皮肤包", icon="PLAY")
-
-            # Quick Dual-Pack A/B Compare
-            abq = layout.box()
-            abq.label(text="双版本直接 A/B 对比", icon="MOD_MIRROR")
-            abq.prop(wm, "qa_source_parts_b", text="B版包")
-            pb = _clean_path(getattr(wm, "qa_source_parts_b", ""))
-            if pb:
-                abq.label(text=f"B：{_short_parts_label(str(pb))}", icon="FILE_3D")
-            abq.operator("cloth_qa.quick_dual_ab", text="一键生成双版本 A/B 对比", icon="OVERLAY")
-
-            # Open existing cache or preferences
-            ubox = layout.box()
-            row_u = ubox.row(align=True)
-            row_u.operator("cloth_qa.open_cache_dir", text="打开已有缓存目录", icon="FILE_FOLDER")
-            if _EXT_PACKAGE:
-                row_u.operator("cloth_qa.open_prefs", text="插件设置", icon="PREFERENCES")
-            return
-
-        ro = state.get("readout", {})
-        cur_fr = ro.get("frame", int(scene.frame_current))
-        tot_fr = state["totalFrames"]
-        clip_name = ro.get("active_clip", "")
-        clip_disp = _clip_cn_label(clip_name) if clip_name else ""
-        hdr = scene.name + (f" · {clip_disp}" if clip_disp else "")
-        col_top.label(text=hdr, icon="OUTLINER_OB_ARMATURE")
-
-        # Compact 1-2 line readout right in the always-visible header
-        line1 = f"#{cur_fr}/{tot_fr - 1} · 拉扯 {ro.get('peak_stretch_pct', 0.0):.0f}% · 限位 {ro.get('lr_hits', 0)} · 碰撞 {ro.get('col_hits', 0)}"
-        col_top.label(text=line1)
-        extras = [f"微抖 {ro.get('peak_jitter_mm', 0.0):.2f}mm"]
-        if state.get("ab"):
-            extras.append(f"A/B差 {ro.get('ab_max_diff_mm', 0.0):.1f}mm")
-        if state.get("hits") and getattr(scene, "qa_show_hits", True):
-            hb = ro.get("hit_body", 0)
-            hc = ro.get("hit_cloth", 0)
-            extras.append(f"穿身 {hb}面 · 互穿 {hc}面")
-        col_top.label(text=" · ".join(extras))
-        if ro.get("vis_has"):
-            vs_cur = state.get("vis_scan") or {}
-            stale_mark = " (已过期)" if vs_cur.get("stale") else ""
-            vsc = float(ro.get("vis_score", 0.0))
-            if vsc > 0.0:
-                cam_lbl = ro.get("vis_cam_label", "")
-                wp = ro.get("vis_worst_pair", "")
-                wp_s = f" · {_pair_label(wp)}" if wp else ""
-                col_top.label(text=f"14机位显眼度：{vsc:.0f}分（{cam_lbl}{wp_s}）{stale_mark}", icon="VIEW_CAMERA")
-            else:
-                col_top.label(text=f"14机位显眼度：0分（本帧 14 角度均不可见）{stale_mark}", icon="CHECKMARK")
-        cur_src = (getattr(scene, "qa_source_parts", "") or "").strip() or state.get("source_parts", "")
-        if cur_src:
-            ov_a_txt = _format_meta_overrides(state.get("overrides"))
-            ver_line = f"当前版：{_short_parts_label(cur_src)}" + (f" [{ov_a_txt}]" if ov_a_txt else "")
-            col_top.label(text=ver_line, icon="FILE_3D")
-        row_src = top.row(align=True)
-        row_src.prop(scene, "qa_source_parts", text="A版包")
-        row_src.operator("cloth_qa.open_cache_dir", text="", icon="FILE_FOLDER")
-        if _EXT_PACKAGE:
-            row_src.operator("cloth_qa.open_prefs", text="", icon="PREFERENCES")
-
-        # 2. Playback, Clip Step & Speed Controls
-        pbox = layout.box()
-        playing = bool(context.screen.is_animation_playing)
-        has_multi_clips = len(state.get("clips", [])) > 1
-        row_play = pbox.row(align=True)
-        sub_prev_c = row_play.row(align=True)
-        sub_prev_c.enabled = has_multi_clips
-        sub_prev_c.operator("cloth_qa.step_clip", text="", icon="REW").direction = -1
-        row_play.operator("cloth_qa.step_frame", text="", icon="PREV_KEYFRAME").delta = -1
-        row_play.operator(
-            "cloth_qa.toggle_play",
-            text="暂停" if playing else "播放",
-            icon="PAUSE" if playing else "PLAY",
-            depress=playing,
-        )
-        row_play.operator("cloth_qa.step_frame", text="", icon="NEXT_KEYFRAME").delta = 1
-        sub_next_c = row_play.row(align=True)
-        sub_next_c.enabled = has_multi_clips
-        sub_next_c.operator("cloth_qa.step_clip", text="", icon="FF").direction = 1
-
-        pbox.prop(scene, "qa_play_speed", text="倍速", slider=True)
-        row_spd = pbox.row(align=True)
-        cur_spd = float(getattr(scene, "qa_play_speed", 1.0))
-        for sp_val, sp_txt in [(0.1, "0.1×"), (0.25, "0.25×"), (0.5, "0.5×"), (1.0, "1×"), (2.0, "2×")]:
-            op = row_spd.operator("cloth_qa.set_speed", text=sp_txt, depress=(abs(cur_spd - sp_val) < 0.015))
-            op.speed = sp_val
-
-        # 3. Viewport Quick Bar (Solid / Material / GameCam) + Color Mode
-        focus = state.get("focus_cloth", "")
-        vbox = layout.box()
-        sh_type = _get_viewport_shading_type(context)
-        in_cam = _is_in_camera_view(context)
-        row_vp = vbox.row(align=True)
-        row_vp.operator("cloth_qa.set_shading", text="60fps实体", depress=(sh_type == "SOLID")).mode = "SOLID"
-        row_vp.operator("cloth_qa.set_shading", text="材质透明", depress=(sh_type == "MATERIAL")).mode = "MATERIAL"
-        row_vp.operator(
-            "cloth_qa.toggle_game_cam",
-            text="退出视角" if in_cam else "游戏视角",
-            icon="VIEW_CAMERA",
-            depress=in_cam,
-        )
-        vbox.prop(scene, "qa_color_mode", text="着色")
-        if scene.qa_color_mode == "AB_DIFF":
-            ab_cur = state.get("ab")
-            if not ab_cur:
-                vbox.label(text="当前无 B 版（已显示中性灰，请先点下方生成 A/B）", icon="INFO")
-            elif focus and focus not in ab_cur.get("by_cloth", {}):
-                vbox.label(text="当前聚焦部位未含在 B 版中，点下方可重算该部位 A/B", icon="INFO")
-            else:
-                leg = _COLOR_LEGENDS.get(scene.qa_color_mode, "")
-                if leg:
-                    vbox.label(text=leg)
-        elif scene.qa_color_mode != "PART_COLOR":
-            leg = _COLOR_LEGENDS.get(scene.qa_color_mode, "")
-            if leg:
-                vbox.label(text=leg)
-
-        # 4. Eyedropper Part Focus + Single-Domain Fast Compute Toggle
-        fbox = layout.box()
-        row_f = fbox.row(align=True)
-        row_f.prop(scene, "qa_focus_object", text="聚焦")
-        sub_cf = row_f.row(align=True)
-        sub_cf.enabled = bool(focus)
-        sub_cf.operator("cloth_qa.clear_focus", text="取消聚焦", icon="X")
-        if focus:
-            fbox.label(text=f"当前：{_cloth_label(focus)}（其余已淡化）", icon="VIS_SEL_11")
-            fbox.prop(wm, "qa_tune_focus_only", text=f"仅重算聚焦部位（{focus} · ~1秒）")
-        elif state.get("focus_notice"):
-            fbox.label(text=state["focus_notice"], icon="ERROR")
-        else:
-            fbox.label(text="点吸管直接戳 3D 模型里的裙子/披风/袖子")
-
-        if state.get("history_notice"):
-            hbox = layout.box()
-            hbox.label(text=state["history_notice"], icon="ERROR")
-
-        # 5. Unified A/B Compare (Version Identity + Dual-Pack Picker + Pending Mismatch Hint + Overlay Mode + Param Diff)
-        abox = layout.box()
-        row_abh = abox.row(align=True)
-        row_abh.label(text="A/B 同屏对比", icon="MOD_MIRROR")
-        if state.get("ab"):
-            row_abh.operator("cloth_qa.clear_ab", text="退出 A/B", icon="X")
-        abox.prop(wm, "qa_tune_ab_preset", text="对比项")
-        if wm.qa_tune_ab_preset == "DUAL_PARTS":
-            abox.prop(wm, "qa_source_parts_b", text="B版包")
-            b_src_sel = (getattr(wm, "qa_source_parts_b", "") or "").strip()
-            if b_src_sel:
-                abox.label(text=f"待比 B：{_short_parts_label(b_src_sel)}", icon="FILE_3D")
-        ab_mismatch = _get_ab_pending_mismatch(scene, state, wm=wm)
-        if ab_mismatch:
-            abox.label(text=ab_mismatch, icon="INFO")
-        row_ab = abox.row()
-        row_ab.scale_y = 1.15
-        row_ab.alert = bool(ab_mismatch)
-        ab_btn_txt = "更新 A/B 对比" if state.get("ab") else "生成 A/B 对比"
-        row_ab.operator("cloth_qa.tune_make_ab", text=ab_btn_txt, icon="OVERLAY")
-
-        if state.get("ab"):
-            ab = state["ab"]
-            col_ab = abox.column(align=True)
-            cur_preset = str(ab.get("preset") or "")
-            if cur_preset:
-                col_ab.label(text=f"当前显示：{_AB_PRESET_SHORT_LABELS.get(cur_preset, cur_preset)}", icon="CHECKMARK")
-            ver_a = ab.get("ver_a") or ab.get("label_a", "A")
-            ver_b = ab.get("ver_b") or ab.get("label_b", "B")
-            tag_a = ab.get("ov_tag_a") or (ab.get("label_a", "") if ab.get("label_a") not in ("", "A", ver_a) else "")
-            tag_b = ab.get("ov_tag_b") or (ab.get("label_b", "") if ab.get("label_b") not in ("", "B", ver_b) else "")
-            ab_mode_cur = getattr(scene, "qa_ab_mode", "WIRE_OVERLAY")
-            role_a = "蓝标" if ab_mode_cur == "SIDE_BY_SIDE" else "实体"
-            role_b = {"WIRE_OVERLAY": "青线", "GHOST_ALPHA": "青影", "SIDE_BY_SIDE": "橙标", "HIDDEN": "隐藏"}.get(ab_mode_cur, "对照")
-            col_ab.label(text=f"A({role_a})：{ver_a}" + (f" [{tag_a}]" if tag_a else ""), icon="SHADING_SOLID")
-            col_ab.label(text=f"B({role_b})：{ver_b}" + (f" [{tag_b}]" if tag_b else ""), icon="SHADING_WIRE")
-            col_ab.prop(scene, "qa_ab_mode", text="显示")
-            if scene.qa_ab_mode == "SIDE_BY_SIDE":
-                col_ab.prop(scene, "qa_ab_offset", text="并排间距(m)", slider=True)
-                col_ab.prop(scene, "qa_ab_show_badges", text="头顶显示 A / B 标识")
-            if scene.qa_ab_mode != "HIDDEN":
-                col_ab.prop(scene, "qa_ab_sync_overlays", text="B 版同步透视层（碰撞体/热力/穿模）")
-            if ab.get("warning"):
-                col_ab.label(text=ab["warning"], icon="ERROR")
-
-            # Parameter diff checklist (automatically follows eyedropper focus)
-            pdiff = ab.get("param_diff_by_cloth", {})
-            odiff = ab.get("override_diff_lines", [])
-            dbox = abox.box()
-            dcol = dbox.column(align=True)
-            if focus:
-                c_lines = pdiff.get(focus, [])
-                all_lines = list(odiff) + list(c_lines)
-                if all_lines:
-                    dcol.label(text=f"{_cloth_label(focus)} 参数变化 ({len(all_lines)}项)", icon="FILE_TEXT")
-                    for ln in all_lines[:8]:
-                        dcol.label(text=f"• {ln}")
-                    if len(all_lines) > 8:
-                        dcol.label(text=f"…其余 {len(all_lines) - 8} 项已省略")
-                else:
-                    dcol.label(text=f"{_cloth_label(focus)}：A 与 B 物理参数完全一致", icon="CHECKMARK")
-            else:
-                if odiff:
-                    dcol.label(text=f"覆写参数差异 ({len(odiff)}项)", icon="FILE_TEXT")
-                    for ln in odiff[:5]:
-                        dcol.label(text=f"• {ln}")
-                if pdiff:
-                    changed_names = [_CLOTH_CN_NAMES.get(cn, cn) for cn in pdiff.keys()]
-                    dcol.label(text=f"配置有改动 ({len(pdiff)} 域)：{', '.join(changed_names)}", icon="FILE_TEXT")
-                    shown = 0
-                    for cn, lns in pdiff.items():
-                        short_cn = _CLOTH_CN_NAMES.get(cn, cn)
-                        for ln in lns:
-                            if shown >= 5:
-                                break
-                            dcol.label(text=f"• [{short_cn}] {ln}")
-                            shown += 1
-                        if shown >= 5:
-                            break
-                    tot_lines = sum(len(v) for v in pdiff.values())
-                    if tot_lines > shown:
-                        dcol.label(text=f"…共 {tot_lines} 项，用吸管戳部位看明细")
-                elif not odiff:
-                    dcol.label(text="全部布料物理参数一致（无配置差异）", icon="CHECKMARK")
-
-
-class VIEW3D_PT_ClothQaObserve(bpy.types.Panel):
-    bl_label = "透视观察"
-    bl_idname = "VIEW3D_PT_ClothQaObserve"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Cloth QA"
-    bl_order = 1
-
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        state = _QA_CACHE.get(scene.name)
-        if not state:
-            layout.label(text="请先加载 QA 场景")
-            return
-
-        # 1. Heatmap fine controls (color mode dropdown is pinned in header)
-        if scene.qa_color_mode != "PART_COLOR":
-            box = layout.box()
-            box.label(text="热力图细调", icon="SHADING_RENDERED")
-            box.prop(scene, "qa_heatmap_target", text="显示层")
-            if scene.qa_color_mode == "STRAIN":
-                box.prop(scene, "qa_strain_max_pct", text="拉扯红线(%)", slider=True)
-            elif scene.qa_color_mode == "JITTER":
-                box.prop(scene, "qa_jitter_eps_mm", text="微抖阈值(mm)", slider=True)
-
-        # 2. Colliders & LocalRange Needles
-        box2 = layout.box()
-        box2.label(text="碰撞体与限位笼", icon="MESH_CAPSULE")
-        if state.get("focus_cloth"):
-            box2.label(text="（已聚焦：仅显示当前部位专属碰撞体与针）", icon="FILTER")
-        box2.prop(scene, "qa_show_colliders", text="显示碰撞体线框")
-        if scene.qa_show_colliders:
-            box2.prop(scene, "qa_show_pr_shell", text="有效碰撞壳 (+粒子半径)")
-            box2.prop(scene, "qa_hide_disabled_colliders", text="隐藏未启用碰撞体")
-            box2.prop(scene, "qa_only_active_colliders", text="仅亮正在顶布料的")
-        box2.prop(scene, "qa_show_lr_needles", text="LocalRange 限位针")
-        if scene.qa_show_lr_needles:
-            box2.prop(scene, "qa_lr_needles_all", text="显示全部（不限触顶）")
-
-        # 3. Dual-Track GPU Hardware Depth-Tested Clipping Overlay (v3.1.0)
-        vbox = layout.box()
-        vbox.label(text="穿模高亮 & GPU 硬件遮挡", icon="HIDE_OFF")
-        vbox.prop(scene, "qa_show_hits", text="显示穿模高亮（显卡直绘）")
-        if not state.get("hits"):
-            vbox.label(text="当前缓存未算穿模（可在「动作词典」勾选附带雷达）", icon="INFO")
-        elif scene.qa_show_hits:
-            row_tr = vbox.row(align=True)
-            row_tr.prop(scene, "qa_show_hits_body", text="布料穿身(深红)", toggle=True)
-            row_tr.prop(scene, "qa_show_hits_cloth", text="布料互穿(橙红)", toggle=True)
-            vbox.prop(scene, "qa_vis_hidden_mode", text="遮挡方式")
-
-            ro = state.get("readout", {})
-            hb = ro.get("hit_body", 0)
-            hc = ro.get("hit_cloth", 0)
-            rmeta = state.get("radar_meta") or {}
-            ex_tag = "根部豁免:开" if rmeta.get("root_exempt") else "根部豁免:关"
-            stat = vbox.column(align=True)
-            stat.label(text=f"本帧双面：穿身 {hb} 面 · 互穿 {hc} 面", icon="CHECKMARK" if (hb + hc) == 0 else "ERROR")
-            if ro.get("hit_b_has"):
-                bhb = ro.get("hit_b_body", 0)
-                bhc = ro.get("hit_b_cloth", 0)
-                stat.label(text=f"对比 B 版：穿身 {bhb} 面 · 互穿 {bhc} 面", icon="CHECKMARK" if (bhb + bhc) == 0 else "INFO")
-            stat.label(text=f"GPU 硬件深度遮挡（随当前镜头实时生效 · {ex_tag}）")
-            for pname, trk, na, nb in ro.get("hit_pairs", [])[:8]:
-                tag = "[穿身]" if trk == 0 else "[互穿]"
-                stat.label(text=f"  {tag} {_pair_label(pname)}: {na}+{nb} 面")
-            n_pairs_all = len(ro.get("hit_pairs", []))
-            if n_pairs_all > 8:
-                stat.label(text=f"  …共 {n_pairs_all} 组命中（用吸管聚焦部位看明细）")
-
-        # 3b. RTX 14-Camera Dual-Ring Visibility Scan & Top 5 Leaderboard (v3.2.0)
-        sbox = layout.box()
-        sbox.label(text="14 机位显眼度体检 & Top 5", icon="VIEW_CAMERA")
-        if not state.get("hits"):
-            sbox.label(text="需先开启穿模雷达数据才能做 14 机位体检", icon="INFO")
-        else:
-            sbox.prop(scene, "qa_vis_scan_preset", text="权重")
-            sbox.prop(scene, "qa_vis_scan_auto_aim", text="点榜单自动对准最穿帮角度")
-            vs = state.get("vis_scan")
-            focus_cur = state.get("focus_cloth", "")
-            scope_hint = f"仅扫聚焦部位：{_cloth_label(focus_cur)}" if focus_cur else "全角色双轨全景扫描"
-            row_sc = sbox.row()
-            row_sc.scale_y = 1.2
-            is_stale = bool(vs and vs.get("stale"))
-            scope_diff = bool(vs and (vs.get("focus_cloth", "") != focus_cur or vs.get("preset") != getattr(scene, "qa_vis_scan_preset", "RELEASE_FULL")))
-            row_sc.alert = is_stale
-            btn_lbl = "重新扫描 14 机位（参数已变）" if is_stale else ("重新扫描 14 机位体检" if vs else "开始 14 机位显眼度体检")
-            row_sc.operator("cloth_qa.run_vis_scan", text=btn_lbl, icon="RENDER_STILL")
-            sbox.label(text=f"本次范围：{scope_hint}", icon="FILTER" if focus_cur else "WORLD")
-
-            if vs is not None:
-                if is_stale:
-                    sbox.label(text="布料参数已变动，下方榜单为旧数据，请点上方重扫", icon="ERROR")
-                elif scope_diff:
-                    sbox.label(text="当前聚焦部位或权重已切换，点上方可按新条件重扫", icon="INFO")
-                dt_s = float(vs.get("elapsed_ms", 0.0)) / 1000.0
-                vf = int(vs.get("visible_frames", 0))
-                tf = int(vs.get("total_frames", 0))
-                bvf = int(vs.get("body_visible_frames", 0))
-                cvf = int(vs.get("cloth_visible_frames", 0))
-                sc_scope = _cloth_label(vs["focus_cloth"]) if vs.get("focus_cloth") else "全角色"
-                s_col = sbox.column(align=True)
-                s_col.label(text=f"已扫 {sc_scope} · 耗时 {dt_s:.2f}s · 显眼 {vf}/{tf}帧", icon="CHECKMARK" if vf == 0 else "INFO")
-                s_col.label(text=f"穿身可见 {bvf}帧 · 互穿可见 {cvf}帧 · 共 {vs.get('total_events', 0)} 处")
-
-                top5 = vs.get("top5_events", [])
-                cur_fr_now = int(scene.frame_current)
-                if not top5:
-                    sbox.label(text="恭喜！14 个角度均未发现玩家肉眼可见穿模", icon="CHECKMARK")
-                else:
-                    for ev in top5:
-                        in_span = int(ev["start_frame"]) <= cur_fr_now <= int(ev["end_frame"])
-                        trk_tag = "穿身" if int(ev["track"]) == 0 else "互穿"
-                        p_cn = _pair_label(ev["pair_name"])
-                        ev_box = sbox.box()
-                        ev_col = ev_box.column(align=True)
-                        row_ev = ev_col.row(align=True)
-                        op_j = row_ev.operator(
-                            "cloth_qa.jump_vis_event",
-                            text=f"#{ev['rank']} [{trk_tag}] {p_cn} · 帧{ev['peak_frame']}",
-                            icon="PLAY" if in_span else "MARKER_HLT",
-                            depress=in_span,
-                        )
-                        op_j.frame = int(ev["peak_frame"])
-                        op_j.cam_idx = int(ev["worst_cam_idx"])
-                        op_j.force_aim = False
-
-                        op_cam = row_ev.operator("cloth_qa.jump_vis_event", text="", icon="VIEW_CAMERA")
-                        op_cam.frame = int(ev["peak_frame"])
-                        op_cam.cam_idx = int(ev["worst_cam_idx"])
-                        op_cam.force_aim = True
-
-                        dur_f = int(ev["duration_frames"])
-                        span_txt = f"{ev['start_frame']}~{ev['end_frame']}({dur_f}帧)" if dur_f > 1 else "单帧"
-                        ev_col.label(text=f"  {ev['worst_cam_label']} · {span_txt} · {ev['peak_score']:.0f}分 ({ev['peak_px']}px)")
-
-        # 4. Full Live Numeric Readout
-        ro = state.get("readout", {})
-        box3 = layout.box()
-        box3.label(text=f"当前帧 #{ro.get('frame', 0)} 详细读数", icon="INFO")
-        col = box3.column(align=True)
-        col.label(text=f"最大拉扯 : {ro.get('peak_stretch_pct', 0.0):.1f} %")
-        col.label(text=f"限位触顶 : {ro.get('lr_hits', 0)} 个")
-        col.label(text=f"碰撞接触 : {ro.get('col_hits', 0)} 个")
-        col.label(text=f"微抖峰值 : {ro.get('peak_jitter_mm', 0.0):.2f} mm")
-        if state.get("ab"):
-            col.label(text=f"A/B 最大差: {ro.get('ab_max_diff_mm', 0.0):.1f} mm")
-
-
-class VIEW3D_PT_ClothQaAnims(bpy.types.Panel):
-    bl_label = "动作词典"
-    bl_idname = "VIEW3D_PT_ClothQaAnims"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Cloth QA"
-    bl_order = 2
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        state = _QA_CACHE.get(scene.name)
-        if not _ANIM_DB["categories"]:
-            _reload_anim_dicts()
-
-        # 1. Quick-jump inside currently loaded cache
-        if state:
-            ro = state.get("readout", {})
-            cur_clip = ro.get("active_clip", "")
-            box = layout.box()
-            box.label(text="当前动作段跳转", icon="ACTION")
-            col = box.column(align=True)
-            for c in state.get("clips", []):
-                sf = int(c["startFrame"])
-                ef = int(c["endFrame"])
-                lbl = f"{_clip_cn_label(c['name'])}  ({sf}~{ef}帧)"
-                op = col.operator("cloth_qa.jump_clip", text=lbl, depress=(c["name"] == cur_clip))
-                op.start_frame = sf
-
-        # 2. Dictionary picker + Manual Run via ClothQaRunner.exe (source parts is pinned in header)
-        dbox = layout.box()
-        dbox.label(text="游戏 & 外部动作词典试播", icon="BOOKMARKS")
-
-        row_m = dbox.row(align=True)
-        row_m.prop(scene, "qa_dict_mode", expand=True)
-
-        if scene.qa_dict_mode == "PRESET":
-            dbox.prop(scene, "qa_dict_preset", text="组合套")
-            prec = _ANIM_DB["presets_by_key"].get(getattr(scene, "qa_dict_preset", ""))
-            if prec and prec.get("note"):
-                dbox.label(text=prec["note"], icon="INFO")
-        else:
-            dbox.prop(scene, "qa_dict_category", text="分类")
-            dbox.prop(scene, "qa_dict_clip", text="动作")
-            crec = _ANIM_DB["clips_by_key"].get(getattr(scene, "qa_dict_clip", ""))
-            if crec:
-                if crec.get("note"):
-                    dbox.label(text=crec["note"], icon="INFO")
-                row_lp = dbox.row(align=True)
-                row_lp.prop(scene, "qa_dict_loops", text="循环次数", slider=True)
-                if crec.get("skeleton_archive"):
-                    dbox.label(text=f"骨架：{Path(crec['skeleton_archive']).name}", icon="ARMATURE_DATA")
-
-        dbox.prop(scene, "qa_dict_run_radar", text="计算穿模红三角（多花几秒）")
-
-        row_go = dbox.row()
-        row_go.scale_y = 1.25
-        has_ab = bool(state and state.get("ab"))
-        base_txt = "运行并预览此组合" if scene.qa_dict_mode == "PRESET" else "运行并预览此动作"
-        btn_txt = f"{base_txt}（同步保留 A/B）" if has_ab else base_txt
-        row_go.operator("cloth_qa.run_dict_action", text=btn_txt, icon="PLAY")
-
-        if _DICT_LAST_STATUS:
-            dbox.label(text=_DICT_LAST_STATUS, icon="CHECKMARK")
-
-        # 3. External Dictionary Import / Auto-Scan / Management
-        ebox = layout.box()
-        ebox.label(text="外部动作包 / Mod 词典扩展", icon="FILE_FOLDER")
-        row_e1 = ebox.row(align=True)
-        row_e1.operator("cloth_qa.import_anim_dict", text="导入词典 (.json)", icon="IMPORT")
-        row_e1.operator("cloth_qa.reload_dicts", text="", icon="FILE_REFRESH")
-        ebox.operator("cloth_qa.scan_anibnd", text="从 .anibnd / .hkx 扫描生成词典", icon="VIEWZOOM")
-
-        col_s = ebox.column(align=True)
-        for src in _ANIM_DB["sources"]:
-            tag = "内置" if src["kind"] == "builtin" else ("目录" if src["kind"] == "custom_dir" else "导入")
-            row_s = col_s.row(align=True)
-            row_s.label(text=f"[{tag}] {src['name']} ({src['clips']}条)")
-            if src["kind"] == "imported":
-                op_u = row_s.operator("cloth_qa.unload_anim_dict", text="", icon="X")
-                op_u.dict_path = src["path"]
-
-
-class VIEW3D_PT_ClothQaTuning(bpy.types.Panel):
-    bl_label = "实时调参"
-    bl_idname = "VIEW3D_PT_ClothQaTuning"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Cloth QA"
-    bl_order = 3
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        state = _QA_CACHE.get(scene.name)
-        if not state:
-            layout.label(text="请先加载 QA 场景")
-            return
-
-        focus = state.get("focus_cloth", "")
-        authored_map = state.get("authored_by_cloth", {})
-
-        # 0. Authored baseline reference readout
-        rbox = layout.box()
-        if focus and focus in authored_map:
-            ai = authored_map[focus]
-            if ai["tm_enabled"]:
-                b0 = ai.get("tm_min_blend", ai["tm_blend"])
-                b1 = ai["tm_blend"]
-                if abs(b1 - b0) > 0.005:
-                    tm_txt = f"分级({b0:.2f}→{b1:.2f})"
-                else:
-                    tm_txt = f"开({b1:.2f})"
-                if ai.get("tm_rot_enabled"):
-                    tm_txt += f"+旋({ai.get('tm_rot_max_blend', 0.0):.2f})"
-            else:
-                tm_txt = "关"
-            row_r = rbox.row(align=True)
-            row_r.label(text=f"文件原值 [{_cloth_label(focus)}]", icon="MOD_PHYSICS")
-            row_r.operator("cloth_qa.tune_read_authored", text="填入滑条", icon="PASTEDOWN")
-            rbox.label(text=f"TM={tm_txt} · 阻尼={ai['damping']:.3f} · 重力={ai['gravity_y']:.1f} · 子步={ai['substeps']}")
-        elif focus:
-            rbox.label(text=f"当前聚焦：{_cloth_label(focus)}（刷新后读取文件原值）", icon="MOD_PHYSICS")
-        else:
-            rbox.label(text="未锁定单部位（在顶部吸管戳部位可开启 1 秒单域快算）", icon="INFO")
-
-        # 1. Three troubleshooting switches + TransferMotion advanced curve & rotational follow
-        wm = context.window_manager
-        sbox = layout.box()
-        sbox.label(text="物理总开关", icon="PREFERENCES")
-        col_tm = sbox.column(align=True)
-        col_tm.label(text="TransferMotion")
-        row_tm = col_tm.row(align=True)
-        row_tm.prop(wm, "qa_tune_tm_mode", expand=True)
-        if wm.qa_tune_tm_mode == "ON":
-            tm_box = sbox.box()
-            row_tp = tm_box.row(align=True)
-            row_tp.operator("cloth_qa.tune_tm_preset", text="恒定随动").preset = "CONST"
-            row_tp.operator("cloth_qa.tune_tm_preset", text="走轻跑强").preset = "GRADED"
-            row_tp.operator("cloth_qa.tune_tm_preset", text="急转防甩").preset = "ANTI_WHIP"
-
-            tm_box.prop(wm, "qa_tune_tm_graded", text="按移速分级（走轻跑强）")
-            if wm.qa_tune_tm_graded:
-                row_ts = tm_box.row(align=True)
-                row_ts.prop(wm, "qa_tune_tm_min_speed", text="起步 m/s")
-                row_ts.prop(wm, "qa_tune_tm_max_speed", text="满速 m/s")
-                row_tb = tm_box.row(align=True)
-                row_tb.prop(wm, "qa_tune_tm_min_blend", text="低速随动", slider=True)
-                row_tb.prop(wm, "qa_tune_tm_max_blend", text="高速随动", slider=True)
-            else:
-                tm_box.prop(wm, "qa_tune_tm_blend", text="恒定随动强度", slider=True)
-
-            tm_box.prop(wm, "qa_tune_tm_rot_enable", text="启用旋转随动（急转防甩）")
-            if wm.qa_tune_tm_rot_enable:
-                row_rs = tm_box.row(align=True)
-                row_rs.prop(wm, "qa_tune_tm_rot_min_speed", text="起转 °/s")
-                row_rs.prop(wm, "qa_tune_tm_rot_max_speed", text="满转 °/s")
-                row_rb = tm_box.row(align=True)
-                row_rb.prop(wm, "qa_tune_tm_rot_min_blend", text="慢转随动", slider=True)
-                row_rb.prop(wm, "qa_tune_tm_rot_max_blend", text="急转随动", slider=True)
-        row_sw = sbox.row(align=True)
-        row_sw.prop(wm, "qa_tune_col_enable", text="碰撞体：开" if wm.qa_tune_col_enable else "碰撞体：关", toggle=True)
-        row_sw.prop(wm, "qa_tune_lr_enable", text="LocalRange：开" if wm.qa_tune_lr_enable else "LocalRange：关", toggle=True)
-
-        # 2. Feel & stiffness sliders (column align=False prevents accidental linked dragging)
-        fbox = layout.box()
-        fbox.label(text="物理手感与刚度微调", icon="SETTINGS")
-        col_f = fbox.column(align=False)
-        col_f.prop(wm, "qa_tune_gravity_scale", text="重力倍率", slider=True)
-        col_f.prop(wm, "qa_tune_stretch_scale", text="拉伸刚度倍率", slider=True)
-        col_f.prop(wm, "qa_tune_bend_scale", text="弯曲刚度倍率", slider=True)
-        col_f.prop(wm, "qa_tune_lr_scale", text="限位距离倍率", slider=True)
-        col_f.prop(wm, "qa_tune_air_drag", text="空气阻力", slider=True)
-
-        row_d = fbox.row(align=True)
-        row_d.prop(wm, "qa_tune_damping_override", text="自定义阻尼")
-        sub_d = row_d.row(align=True)
-        sub_d.enabled = bool(wm.qa_tune_damping_override)
-        sub_d.prop(wm, "qa_tune_damping", text="", slider=True)
-
-        row_ss = fbox.row(align=True)
-        row_ss.prop(wm, "qa_tune_substeps_override", text="自定义子步数")
-        sub_ss = row_ss.row(align=True)
-        sub_ss.enabled = bool(wm.qa_tune_substeps_override)
-        sub_ss.prop(wm, "qa_tune_substeps", text="")
-
-        # 3. Strict manual Refresh Preview + Reset / Copy (A/B compare is pinned in header)
-        abox = layout.box()
-        if state.get("tune_dirty"):
-            abox.label(text="调参已改动，请点「应用调参并刷新」生效", icon="ERROR")
-
-        row_go = abox.row()
-        row_go.scale_y = 1.3
-        row_go.alert = bool(state.get("tune_dirty"))
-        row_go.operator("cloth_qa.tune_refresh", text="应用调参并刷新", icon="FILE_REFRESH")
-
-        row_u = abox.row(align=True)
-        row_u.operator("cloth_qa.tune_reset", text="重置全部调参", icon="LOOP_BACK")
-        row_u.operator("cloth_qa.tune_copy_params", text="复制当前参数", icon="COPYDOWN")
-
-        if _TUNE_LAST_STATUS:
-            abox.label(text=_TUNE_LAST_STATUS, icon="CHECKMARK")
-
-
-class VIEW3D_PT_ClothQaCameraAB(bpy.types.Panel):
-    bl_label = "游戏摄像机"
-    bl_idname = "VIEW3D_PT_ClothQaCameraAB"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Cloth QA"
-    bl_order = 4
-    bl_options = {"DEFAULT_CLOSED"}
-
-    def draw(self, context):
-        layout = self.layout
-        scene = context.scene
-        state = _QA_CACHE.get(scene.name)
-        if not state:
-            layout.label(text="请先加载 QA 场景")
-            return
-
-        # Pure Third-Person Game Camera rig controls (Toggle GameCam is pinned in header)
-        cbox = layout.box()
-        cbox.label(text="游戏视角预设（点按切入/退出）", icon="CAMERA_DATA")
-        active_pid = _match_gamecam_preset(scene) if _is_in_camera_view(context) else ""
-        row_g = cbox.row(align=True)
-        for pid, ptxt in [("BACK", "真机默认"), ("SPRINT", "疾跑"), ("WARDROBE", "衣柜")]:
-            row_g.operator("cloth_qa.set_gamecam_preset", text=ptxt, depress=(active_pid == pid)).preset = pid
-        row_p = cbox.row(align=True)
-        for pid, ptxt in [("FRONT", "正前"), ("LEFT", "左"), ("RIGHT", "右"), ("TOP", "俯")]:
-            row_p.operator("cloth_qa.set_gamecam_preset", text=ptxt, depress=(active_pid == pid)).preset = pid
-
-        col_c = cbox.column(align=False)
-        col_c.prop(scene, "qa_gamecam_dist", text="距离(m)", slider=True)
-        col_c.prop(scene, "qa_gamecam_pitch", text="俯仰角(°)", slider=True)
-        col_c.prop(scene, "qa_gamecam_yaw", text="环绕角(°)", slider=True)
-        col_c.prop(scene, "qa_gamecam_target_z", text="瞄准高度(m)", slider=True)
-        col_c.prop(scene, "qa_gamecam_fov", text="垂直视野 FOV(°)", slider=True)
-        cbox.prop(scene, "qa_gamecam_follow_char", text="跟随角色移动")
-
+# [Gemini-Web] UI Panels moved to qa_ui_panels.py
 
 # ===================== Panel 5: Auto-Evolution Result Shelf (v3.3.0 M5) =====================
 
 _OPT_RUNS_CACHE: list[dict] = []
 _OPT_RUNS_BY_KEY: dict[str, dict] = {}
+_CHAIN_RUNS_CACHE: list[dict] = []
+_CHAIN_RUNS_BY_KEY: dict[str, dict] = {}
 _OPT_LAST_STATUS: str = ""
 _OPT_LAST_EXPORT_DIR: str = ""
 _OPT_BG_PROC = None
@@ -6641,6 +6251,7 @@ _OPT_BG_PROGRESS_FILE: Path | None = None
 _OPT_BG_OUT_DIR: Path | None = None
 _OPT_BG_STATUS: str = ""
 _OPT_ENUM_ITEMS_REF: list[tuple[str, str, str]] = []
+_CHAIN_ENUM_ITEMS_REF: list[tuple[str, str, str]] = []
 _OPT_EXAM_ITEMS_REF: list[tuple[str, str, str]] = []
 _OPT_PROF_ITEMS_REF: list[tuple[str, str, str]] = []
 
@@ -6649,12 +6260,17 @@ def _get_opt_search_dirs() -> list[Path]:
     dirs: list[Path] = []
     seen: set[str] = set()
     cands: list[Path] = []
-    if _USER_DATA_DIR is not None:
-        cands.append(_USER_DATA_DIR / "opt_runs")
-    cands.append(_TOOL_DIR / "_qa_opt_runs")
+    prefs = _get_prefs()
+    if prefs is not None:
+        p_ext = _clean_path(getattr(prefs, "extra_opt_runs_dir", ""))
+        if p_ext is not None:
+            cands.append(p_ext)
     env_runs = os.environ.get("CLOTH_QA_OPT_RUNS_DIR", "").strip().strip('"')
     if env_runs:
         cands.append(Path(env_runs))
+    if _USER_DATA_DIR is not None:
+        cands.append(_USER_DATA_DIR / "opt_runs")
+    cands.append(_TOOL_DIR / "_qa_opt_runs")
     for d in cands:
         try:
             key = str(d.resolve()).lower()
@@ -6738,6 +6354,74 @@ def _opt_run_enum_items(self, context):
     return items
 
 
+def _scan_chain_runs() -> list[dict]:
+    """Scan local opt run directories for v3.8 --chain-domains chain_summary.json packs. [Antigravity]"""
+    global _CHAIN_RUNS_CACHE, _CHAIN_RUNS_BY_KEY
+    found: list[dict] = []
+    seen_files: set[str] = set()
+    for base in _get_opt_search_dirs():
+        if not base.is_dir():
+            continue
+        for jf in base.glob("*/chain_summary.json"):
+            try:
+                rkey = str(jf.resolve()).lower()
+            except Exception:
+                rkey = str(jf).lower()
+            if rkey in seen_files:
+                continue
+            seen_files.add(rkey)
+            try:
+                data = json.loads(jf.read_text(encoding="utf-8"))
+                meta = data.get("meta") or {}
+                if data.get("kind") != "cloth_qa_chain_run" or not meta:
+                    continue
+                found.append({
+                    "key": str(jf.resolve()),
+                    "dir": str(jf.parent.resolve()),
+                    "run_name": jf.parent.name,
+                    "created_at": str(meta.get("created_at", "")),
+                    "status": str(data.get("status", "")),
+                    "locked_count": int(data.get("locked_count", 0)),
+                    "total_planned": int(data.get("total_planned", 0)),
+                    "elapsed_s": float(meta.get("elapsed_s", 0.0)),
+                    "final_me3_dir": str(data.get("final_me3_dir", "")),
+                    "final_parts": str(data.get("final_parts", "")),
+                    "data": data,
+                })
+            except Exception:
+                continue
+    found.sort(key=lambda x: (x["created_at"], x["run_name"]), reverse=True)
+    _CHAIN_RUNS_CACHE = found
+    _CHAIN_RUNS_BY_KEY = {it["key"]: it for it in found}
+    return found
+
+
+def _opt_chain_enum_items(self, context):
+    global _CHAIN_ENUM_ITEMS_REF
+    if not _CHAIN_RUNS_CACHE:
+        _scan_chain_runs()
+    items: list[tuple[str, str, str]] = []
+    for it in _CHAIN_RUNS_CACHE[:24]:
+        st_ico = "✓" if it["status"] == "completed" else "⚠"
+        lbl = f"{st_ico} [{it['locked_count']}/{it['total_planned']}域] {it['run_name']}"
+        desc = f"状态:{it['status']} | 耗时 {it['elapsed_s']:.1f}s | {it['dir']}"
+        items.append((it["key"], lbl, desc))
+    if not items:
+        items.append(("__NONE__", "（暂无多域接力记录）", "尚未发现 --chain-domains 生成的 chain_summary.json"))
+    _CHAIN_ENUM_ITEMS_REF = items
+    return items
+
+
+def _get_selected_chain_run(wm) -> dict | None:
+    key = getattr(wm, "qa_opt_chain_select", "__NONE__") if wm is not None else "__NONE__"
+    if not _CHAIN_RUNS_BY_KEY:
+        _scan_chain_runs()
+    run = _CHAIN_RUNS_BY_KEY.get(key)
+    if run is None and _CHAIN_RUNS_CACHE:
+        run = _CHAIN_RUNS_CACHE[0]
+    return run
+
+
 def _opt_exam_enum_items(self, context):
     global _OPT_EXAM_ITEMS_REF
     items: list[tuple[str, str, str]] = []
@@ -6767,14 +6451,42 @@ def _opt_exam_enum_items(self, context):
             except Exception:
                 continue
     if len(verified_paths) >= 2:
-        items.insert(
-            0,
-            (
-                ",".join(verified_paths),
-                f"联合考卷：{' + '.join(verified_roles)}",
-                "去重合并所有已签字角色考卷同考，防止顾此失彼",
-            ),
-        )
+        # Offer primary/secondary weighted joint exams (v3.6) + 50/50 balanced joint exam [Antigravity]
+        by_sid = {Path(p).stem.lower(): p for p in verified_paths}
+        if "recluse_exam" in by_sid and "duchess_exam" in by_sid:
+            items.insert(
+                0,
+                (
+                    f"{by_sid['recluse_exam']}:0.7,{by_sid['duchess_exam']}:0.3",
+                    "【主次联考】隐士为主(70%) + 女爵为辅(30%)",
+                    "以隐士为最高优先级（70% 权重 + 隐士基础动作防回退红线），兼顾女爵（30%）",
+                ),
+            )
+            items.insert(
+                1,
+                (
+                    f"{by_sid['duchess_exam']}:0.7,{by_sid['recluse_exam']}:0.3",
+                    "【主次联考】女爵为主(70%) + 隐士为辅(30%)",
+                    "以女爵为最高优先级（70% 权重 + 女爵基础动作防回退红线），兼顾隐士（30%）",
+                ),
+            )
+            items.insert(
+                2,
+                (
+                    ",".join(verified_paths),
+                    f"【均衡联考】{' + '.join(verified_roles)} (50/50)",
+                    "去重合并所有已签字角色考卷均权同考",
+                ),
+            )
+        else:
+            items.insert(
+                0,
+                (
+                    ",".join(verified_paths),
+                    f"联合考卷：{' + '.join(verified_roles)}",
+                    "去重合并所有已签字角色考卷同考，防止顾此失彼",
+                ),
+            )
     if not items:
         items.append(("duchess_exam", "女爵考卷 (默认)", "默认女爵考卷"))
     _OPT_EXAM_ITEMS_REF = items
@@ -6847,6 +6559,38 @@ def _opt_overrides_to_cli_dict(ov: dict | None) -> dict[str, str]:
                     out["--tm-rot-min-blend"] = f"{float(ov['tm_rot_min_blend']):.4f}"
                 if ov.get("tm_rot_max_blend") is not None:
                     out["--tm-rot-max-blend"] = f"{float(ov['tm_rot_max_blend']):.4f}"
+    # v3.7 orthogonal fine-tuning CLI forwarding (ensures 100% A/B parity with v3.7 champions) [Antigravity]
+    _v37_scale_map = (
+        ("vert_stiff_scale", "--vert-stiff-scale", 1.0, ".4f"),
+        ("ring_stiff_scale", "--ring-stiff-scale", 1.0, ".4f"),
+        ("tether_stiff_scale", "--tether-stiff-scale", 1.0, ".4f"),
+        ("comp_len_scale", "--comp-len-scale", 1.0, ".4f"),
+        ("bend_vert_scale", "--bend-vert-scale", 1.0, ".4f"),
+        ("bend_horiz_scale", "--bend-horiz-scale", 1.0, ".4f"),
+        ("rest_curv_scale", "--rest-curv-scale", 1.0, ".4f"),
+        ("lr_depth_slope", "--lr-depth-slope", 0.0, ".4f"),
+        ("lr_maxd_front_scale", "--lr-front-scale", 1.0, ".4f"),
+        ("lr_maxd_side_scale", "--lr-side-scale", 1.0, ".4f"),
+        ("lr_maxd_back_scale", "--lr-back-scale", 1.0, ".4f"),
+        ("lr_stiff_scale", "--lr-stiff-scale", 1.0, ".4f"),
+        ("particle_radius_delta_mm", "--particle-radius-delta-mm", 0.0, ".2f"),
+        ("friction_scale", "--friction-scale", 1.0, ".4f"),
+    )
+    for k_name, cli_flag, neutral_v, fmt in _v37_scale_map:
+        val = ov.get(k_name)
+        if val is not None and abs(float(val) - neutral_v) > 1e-4:
+            out[cli_flag] = format(float(val), fmt)
+    minn_v = ov.get("lr_minn_delta_mm")
+    if minn_v is None:
+        minn_v = ov.get("lr_minn_back_delta_mm")
+    if minn_v is not None and abs(float(minn_v)) > 1e-3:
+        out["--lr-minn-delta-mm"] = f"{float(minn_v):.2f}"
+    maxn_v = ov.get("lr_maxn_delta_mm")
+    if maxn_v is None:
+        maxn_v = ov.get("lr_maxn_front_delta_mm")
+    if maxn_v is not None and abs(float(maxn_v)) > 1e-3:
+        out["--lr-maxn-delta-mm"] = f"{float(maxn_v):.2f}"
+
     c_patches = ov.get("collider_patches")
     if isinstance(c_patches, list) and len(c_patches) > 0:
         cp_path = _get_tune_cache_dir() / "_opt_collider_patches.json"
@@ -6854,6 +6598,28 @@ def _opt_overrides_to_cli_dict(ov: dict | None) -> dict[str, str]:
         cp_path.write_text(json.dumps(c_patches, ensure_ascii=False), encoding="utf-8")
         out["--collider-patches"] = str(cp_path)
     return out
+
+
+def _summarize_v37_fine_knobs(ov: dict | None) -> str:
+    """Compact one-line Chinese summary of active v3.7 orthogonal fine-tuning knobs for Panel 5 cards."""
+    if not isinstance(ov, dict):
+        return ""
+    parts: list[str] = []
+    checks = (
+        ("vert_stiff_scale", 1.0, "竖拉", "{:.2f}"),
+        ("ring_stiff_scale", 1.0, "横拉", "{:.2f}"),
+        ("bend_vert_scale", 1.0, "竖弯", "{:.2f}"),
+        ("bend_horiz_scale", 1.0, "横弯", "{:.2f}"),
+        ("lr_depth_slope", 0.0, "深梯", "{:+.2f}"),
+        ("lr_stiff_scale", 1.0, "笼硬", "{:.2f}"),
+        ("particle_radius_delta_mm", 0.0, "缓冲", "{:+.1f}mm"),
+        ("friction_scale", 1.0, "摩擦", "{:.2f}"),
+    )
+    for k, neu, lbl, fmt in checks:
+        v = ov.get(k)
+        if v is not None and abs(float(v) - neu) > 1e-3:
+            parts.append(f"{lbl}{fmt.format(float(v))}")
+    return " ".join(parts[:5]) + ("…" if len(parts) > 5 else "")
 
 
 def _apply_champion_to_wm_sliders(wm, ov: dict | None):
@@ -6905,14 +6671,85 @@ def _get_selected_opt_run_and_champ(wm, rank: int) -> tuple[dict | None, dict | 
         _scan_opt_runs()
     run = _OPT_RUNS_BY_KEY.get(key)
     if run is None and _OPT_RUNS_CACHE:
-        run = _OPT_RUNS_CACHE[0]
+        # Auto-match latest run for currently focused cloth if available (v3.6 OPT_CHAMPION alignment)
+        scene = getattr(bpy.context, "scene", None)
+        state = _QA_CACHE.get(scene.name) if scene is not None else None
+        focus = (state.get("focus_cloth", "") if state else "").lower()
+        if focus:
+            run = next((r for r in _OPT_RUNS_CACHE if str(r.get("cloth", "")).lower() == focus), None)
+        if run is None:
+            run = _OPT_RUNS_CACHE[0]
     if run is None:
-        return None, None, "未找到可用的炼丹结果（请先刷新列表或跑一次炼丹）"
+        return None, None, "未找到可用的炼丹结果（请在插件设置「附加炼丹结果目录」指向 _qa_opt_runs 或先跑一次炼丹）"
     champs = run["data"].get("champions") or []
     ch = next((c for c in champs if int(c.get("champion_rank", 0)) == int(rank)), None)
     if ch is None:
         return run, None, f"该次炼丹结果中不存在冠军 #{rank}"
     return run, ch, ""
+
+
+class VIEW3D_OT_ClothQaRunStructureAudit(bpy.types.Operator):
+    bl_idname = "cloth_qa.run_structure_audit"
+    bl_label = "<1秒结构预检"
+    bl_description = "扫描当前皮肤包全部布料域（不跑仿真，<1~1.5秒）：自动揪出误钉 OP[5] 暗桩、稀疏列距、切弦长边，并在有当前动作时同步检测关节链碰撞体断层与闭环底摆步幅预算"
+    bl_options = set()
+
+    def execute(self, context):
+        scene = context.scene
+        state = _QA_CACHE.get(scene.name)
+        if not state:
+            self.report({"ERROR"}, "请先载入 QA 场景")
+            return {"CANCELLED"}
+        parts_p = _clean_path(getattr(scene, "qa_source_parts", "")) or _clean_path(state.get("source_parts", ""))
+        if parts_p is None or not parts_p.is_file():
+            self.report({"ERROR"}, "未找到当前皮肤包 .partsbnd.dcx 路径")
+            return {"CANCELLED"}
+        out_json = _get_tune_cache_dir() / "_structure_audit.json"
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(_RUNNER_EXE),
+            "--audit-structure",
+            "--parts", str(parts_p),
+            "--out-json", str(out_json),
+        ] + _get_extra_runner_args()
+        # Attach current scene clips if available so Checks 5 & 6 also evaluate dynamic joint gaps & stride budget [Antigravity]
+        clips_spec = _infer_clips_spec_from_state(state)
+        anim_dir = _get_anim_dir()
+        if clips_spec and anim_dir.is_dir():
+            cmd.extend(["--clips", clips_spec, "--anim-dir", str(anim_dir)])
+            skel_p = str(state.get("skeleton_archive") or "").strip()
+            if skel_p and Path(skel_p).is_file():
+                cmd.extend(["--skel", skel_p])
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0 or not out_json.is_file():
+            err_tail = (r.stderr or r.stdout or "unknown error").strip().splitlines()[-1]
+            self.report({"ERROR"}, f"结构预检失败：{err_tail}")
+            return {"CANCELLED"}
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        aud_map = {}
+        for d in (data.get("domains") or []):
+            cn = str(d.get("ClothName", ""))
+            if cn:
+                aud_map[cn] = d
+        state["structure_audits"] = aud_map
+        lo_aud = data.get("lo_texture_audit")
+        state["lo_texture_audit"] = lo_aud if isinstance(lo_aud, dict) else None
+        scene.qa_show_struct_audit = True
+        for win in bpy.context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+        crit = int(data.get("critical_count", 0))
+        warn = int(data.get("warn_count", 0))
+        ms = int(data.get("elapsed_ms", 0))
+        dyn_tag = f" · 含{int(data.get('exam_total_frames', 0))}帧动态" if data.get("has_motion_exam") else " · 纯静态"
+        lo_st = str((lo_aud or {}).get("Status", "PASS")) if isinstance(lo_aud, dict) else "PASS"
+        lo_tag = f" · LO贴图[{lo_st}]" if lo_st != "PASS" else " · LO贴图OK"
+        self.report(
+            {"WARNING" if (crit > 0 or lo_st == "CRITICAL") else "INFO"},
+            f"结构预检完成（{ms}ms{dyn_tag}{lo_tag}）：红警 {crit} · 提示 {warn} · 健康 {int(data.get('pass_count', 0))}",
+        )
+        return {"FINISHED"}
 
 
 def _opt_bg_timer():
@@ -6927,22 +6764,41 @@ def _opt_bg_timer():
         except Exception:
             pass
     rc = proc.poll()
+    try:
+        for win in bpy.context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    except Exception:
+        pass
     if rc is None:
         return 1.5
     # Finished!
     _OPT_BG_PROC = None
     _scan_opt_runs()
+    _scan_chain_runs()
     if rc == 0:
         _OPT_BG_STATUS = ""
-        _OPT_LAST_STATUS = "后台炼丹完成！冠军卡已自动刷新，可直接点 A/B 对比"
         wm = _get_wm()
         if wm is not None and _OPT_BG_OUT_DIR is not None:
+            chain_key = str((_OPT_BG_OUT_DIR / "chain_summary.json").resolve())
             cand_key = str((_OPT_BG_OUT_DIR / "candidates.json").resolve())
-            if cand_key in _OPT_RUNS_BY_KEY:
+            if chain_key in _CHAIN_RUNS_BY_KEY:
+                _OPT_LAST_STATUS = "多域接力完成！汇总与最终 ME3 成品已刷新"
+                try:
+                    wm.qa_opt_chain_select = chain_key
+                except Exception:
+                    pass
+            elif cand_key in _OPT_RUNS_BY_KEY:
+                _OPT_LAST_STATUS = "后台炼丹完成！冠军卡已自动刷新，可直接点 A/B 对比"
                 try:
                     wm.qa_opt_run_select = cand_key
                 except Exception:
                     pass
+            else:
+                _OPT_LAST_STATUS = "后台炼丹完成！已刷新结果列表"
+        else:
+            _OPT_LAST_STATUS = "后台炼丹完成！冠军卡已自动刷新"
     else:
         _OPT_BG_STATUS = ""
         _OPT_LAST_STATUS = f"后台炼丹退出异常 (rc={rc})，请查看输出目录日志"
@@ -6952,18 +6808,25 @@ def _opt_bg_timer():
 class VIEW3D_OT_ClothQaOptRefreshRuns(bpy.types.Operator):
     bl_idname = "cloth_qa.opt_refresh_runs"
     bl_label = "刷新炼丹列表"
-    bl_description = "重新扫描本地 _qa_opt_runs 与用户持久化目录，立刻发现 AI 或本机刚炼完的冠军方案"
+    bl_description = "重新扫描本地 _qa_opt_runs 与用户持久化目录，立刻发现单域炼丹与多域串联接力结果"
     bl_options = set()
 
     def execute(self, context):
         global _OPT_LAST_STATUS
         runs = _scan_opt_runs()
+        chains = _scan_chain_runs()
         if runs:
             try:
                 context.window_manager.qa_opt_run_select = runs[0]["key"]
             except Exception:
                 pass
-            _OPT_LAST_STATUS = f"已发现 {len(runs)} 份炼丹记录，当前显示最新：{runs[0]['cloth']}"
+        if chains:
+            try:
+                context.window_manager.qa_opt_chain_select = chains[0]["key"]
+            except Exception:
+                pass
+        if runs or chains:
+            _OPT_LAST_STATUS = f"已刷新：单域 {len(runs)} 份 · 多域接力 {len(chains)} 份"
         else:
             _OPT_LAST_STATUS = "暂未找到炼丹记录"
         self.report({"INFO"}, _OPT_LAST_STATUS)
@@ -6994,7 +6857,7 @@ class VIEW3D_OT_ClothQaOptOpenReport(bpy.types.Operator):
 class VIEW3D_OT_ClothQaOptFillChampion(bpy.types.Operator):
     bl_idname = "cloth_qa.opt_fill_champion"
     bl_label = "填入滑条"
-    bl_description = "将该冠军的 6 维黄金旋钮（阻尼/拉伸/弯曲/限位/TM 走轻跑强+急转护航）填入面板 3 滑条，方便继续微调"
+    bl_description = "将该冠军的 6 维黄金旋钮（阻尼/拉伸/弯曲/限位/TM 走轻跑强+急转护航）填入「手动微调物理」子面板滑条微调"
     bl_options = set()
 
     champion_rank: IntProperty(default=2, min=1, max=3)
@@ -7010,7 +6873,7 @@ class VIEW3D_OT_ClothQaOptFillChampion(bpy.types.Operator):
         state = _QA_CACHE.get(context.scene.name)
         if state:
             state["tune_dirty"] = True
-        msg = f"已将 #{self.champion_rank} {ch.get('role_title', '')} ({ch.get('id', '')}) 参数填入面板 3 滑条"
+        msg = f"已将 #{self.champion_rank} {ch.get('role_title', '')} ({ch.get('id', '')}) 参数填入「手动微调物理」子面板"
         _OPT_LAST_STATUS = msg
         _TUNE_LAST_STATUS = msg
         self.report({"INFO"}, msg)
@@ -7191,18 +7054,26 @@ class VIEW3D_OT_ClothQaOptExportMe3Copy(bpy.types.Operator):
         (out_root / f"me3_test_champ{self.champion_rank}.me3").write_text(me3_text, encoding="utf-8")
 
         parity_str = "对账通过"
+        lo_warn_msg = ""
         if report_json.is_file():
             try:
                 rep = json.loads(report_json.read_text(encoding="utf-8"))
                 pr = rep.get("parity") or {}
                 if pr.get("checked"):
                     parity_str = f"对账误差 {pr.get('maxDispErrMm', 0.0):.4f}mm"
+                lo_aud = rep.get("lo_texture_audit")
+                if isinstance(lo_aud, dict) and str(lo_aud.get("Status", "PASS")) != "PASS":
+                    lo_warn_msg = f"【LO贴图{lo_aud.get('Status')}】{lo_aud.get('SummaryCn', '')}"
             except Exception:
                 pass
 
         _OPT_LAST_EXPORT_DIR = str(out_root)
         _OPT_LAST_STATUS = f"ME3 副本已导出（{parity_str} · 原档 SHA256 零变动）-> {out_root.name}"
-        self.report({"INFO"}, _OPT_LAST_STATUS)
+        if lo_warn_msg:
+            _OPT_LAST_STATUS = f"{_OPT_LAST_STATUS} | {lo_warn_msg}"
+            self.report({"WARNING"}, _OPT_LAST_STATUS)
+        else:
+            self.report({"INFO"}, _OPT_LAST_STATUS)
         return {"FINISHED"}
 
 
@@ -7223,13 +7094,78 @@ class VIEW3D_OT_ClothQaOptOpenExportDir(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class VIEW3D_OT_ClothQaOptSetTrials(bpy.types.Operator):
-    bl_idname = "cloth_qa.opt_set_trials"
-    bl_label = "快捷设置初试组数"
-    bl_description = "一键切换初试海选组数档位（150组适合 CPU 快扫，300/480组适合 OpenCL GPU 深度海选）"
+class VIEW3D_OT_ClothQaOptOpenChainReport(bpy.types.Operator):
+    bl_idname = "cloth_qa.opt_open_chain_report"
+    bl_label = "打开多域汇总报告"
+    bl_description = "打开本次 --chain-domains 自动串联接力生成的 chain_summary.md 汇总对比报告"
     bl_options = set()
 
-    trials: IntProperty(default=300, min=32, max=600)
+    def execute(self, context):
+        run = _get_selected_chain_run(context.window_manager)
+        if not run:
+            self.report({"WARNING"}, "暂无可用的多域接力记录")
+            return {"CANCELLED"}
+        rdir = Path(run["dir"])
+        md = rdir / "chain_summary.md"
+        target = md if md.is_file() else rdir
+        try:
+            os.startfile(str(target))
+        except Exception:
+            subprocess.Popen(["explorer", str(rdir)])
+        return {"FINISHED"}
+
+
+class VIEW3D_OT_ClothQaOptOpenChainMe3(bpy.types.Operator):
+    bl_idname = "cloth_qa.opt_open_chain_me3"
+    bl_label = "打开 ME3 成品目录"
+    bl_description = "打开多域串联接力产出的独立 me3_final 测试目录（含 HI/LO 同步皮肤包与离线 .me3 配置）"
+    bl_options = set()
+
+    def execute(self, context):
+        run = _get_selected_chain_run(context.window_manager)
+        me3_dir = Path(run["final_me3_dir"]) if (run and run.get("final_me3_dir")) else None
+        if not me3_dir or not me3_dir.is_dir():
+            self.report({"WARNING"}, "该多域接力记录未产出 me3_final 目录")
+            return {"CANCELLED"}
+        try:
+            os.startfile(str(me3_dir))
+        except Exception:
+            subprocess.Popen(["explorer", str(me3_dir)])
+        return {"FINISHED"}
+
+
+class VIEW3D_OT_ClothQaOptLoadChainAsB(bpy.types.Operator):
+    bl_idname = "cloth_qa.opt_load_chain_as_b"
+    bl_label = "设为 B 版对比"
+    bl_description = "将多域接力产出的最终皮肤包填入顶部 A/B 对比的 B 版皮肤包并切到「双版本皮肤包」，点顶部「生成/更新 A/B」即可全套肉眼对比"
+    bl_options = set()
+
+    def execute(self, context):
+        global _OPT_LAST_STATUS
+        wm = context.window_manager
+        run = _get_selected_chain_run(wm)
+        fp = Path(run["final_parts"]) if (run and run.get("final_parts")) else None
+        if not fp or not fp.is_file():
+            self.report({"WARNING"}, "未找到该多域接力的最终 .partsbnd.dcx 成品")
+            return {"CANCELLED"}
+        wm.qa_source_parts_b = str(fp)
+        try:
+            wm.qa_tune_ab_preset = "DUAL_PARTS"
+        except Exception:
+            pass
+        _OPT_LAST_STATUS = f"已将多域成品设为 B 版（{fp.name}），请点顶部「生成/更新 A/B」预览全套对比"
+        self.report({"INFO"}, _OPT_LAST_STATUS)
+        return {"FINISHED"}
+
+
+class VIEW3D_OT_ClothQaOptSetTrials(bpy.types.Operator):
+    """Retained for external scripts / CLI helpers; UI now uses qa_opt_simple_tier."""
+    bl_idname = "cloth_qa.opt_set_trials"
+    bl_label = "快捷设置初试组数"
+    bl_description = "一键切换初试海选组数档位（300组快扫 / 480组均衡 / 720组 v3.8 推荐完整精雕）"
+    bl_options = set()
+
+    trials: IntProperty(default=720, min=32, max=1200)
 
     def execute(self, context):
         context.window_manager.qa_opt_trials = int(self.trials)
@@ -7239,7 +7175,7 @@ class VIEW3D_OT_ClothQaOptSetTrials(bpy.types.Operator):
 class VIEW3D_OT_ClothQaOptStartRun(bpy.types.Operator):
     bl_idname = "cloth_qa.opt_start_run"
     bl_label = "启动后台炼丹"
-    bl_description = "在后台非阻塞启动 cloth_opt_engine.py（OpenCL GPU / 多核 CPU 初试 + Optuna 多目标 + GPU 14 机位复试），期间 Blender 视口照常 60FPS 操作不卡死"
+    bl_description = "在后台非阻塞启动 cloth_opt_engine.py（v3.8 OpenCL 全显存 14 机位闭环 / 可选 --chain-domains 多域自动串联），期间 Blender 视口照常 60FPS 操作不卡死"
     bl_options = set()
 
     def execute(self, context):
@@ -7251,14 +7187,17 @@ class VIEW3D_OT_ClothQaOptStartRun(bpy.types.Operator):
         scene = context.scene
         wm = context.window_manager
         state = _QA_CACHE.get(scene.name)
+        chain_mode = bool(getattr(wm, "qa_opt_chain_mode", False))
+        chain_spec = str(getattr(wm, "qa_opt_chain_domains", "auto") or "auto").strip()
         focus = state.get("focus_cloth", "") if state else ""
-        if not focus and state:
-            cloths = [m["clothName"] for m in state.get("meshes", []) if m.get("isCloth")]
-            if len(cloths) == 1:
-                focus = cloths[0]
-        if not focus:
-            self.report({"ERROR"}, "请先用顶部吸管在 3D 视口戳选要炼丹的单个布料部位")
-            return {"CANCELLED"}
+        if not chain_mode:
+            if not focus and state:
+                cloths = [m["clothName"] for m in state.get("meshes", []) if m.get("isCloth")]
+                if len(cloths) == 1:
+                    focus = cloths[0]
+            if not focus:
+                self.report({"ERROR"}, "请先用顶部吸管在 3D 视口戳选要炼丹的单个布料部位（或勾选下方「多域自动串联接力」）")
+                return {"CANCELLED"}
 
         parts_p = _clean_path(getattr(scene, "qa_source_parts", ""))
         if (parts_p is None or not parts_p.is_file()) and state and state.get("source_parts"):
@@ -7282,15 +7221,20 @@ class VIEW3D_OT_ClothQaOptStartRun(bpy.types.Operator):
 
         import datetime as _dt
         stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_c = "".join(c if (c.isalnum() or c in "_-") else "_" for c in focus)
-        out_dir = _get_default_opt_out_root() / f"{stamp}_{safe_c}"
+        if chain_mode:
+            out_dir = _get_default_opt_out_root() / f"{stamp}_CHAIN"
+        else:
+            safe_c = "".join(c if (c.isalnum() or c in "_-") else "_" for c in focus)
+            out_dir = _get_default_opt_out_root() / f"{stamp}_{safe_c}"
         out_dir.mkdir(parents=True, exist_ok=True)
         prog_json = out_dir / "_progress.json"
 
         exam_ref = getattr(wm, "qa_opt_exam_select", "duchess_exam")
         prof_ref = getattr(wm, "qa_opt_profile_select", "AUTO")
-        trials = int(getattr(wm, "qa_opt_trials", 300))
+        trials = int(getattr(wm, "qa_opt_trials", 720))
+        rounds = int(getattr(wm, "qa_opt_rounds", 1))
         stage1_be = str(getattr(wm, "qa_opt_stage1_backend", "auto") or "auto")
+        stage1_cams = str(getattr(wm, "qa_opt_stage1_vis_cams", "6") or "6")
         use_gpu = bool(getattr(wm, "qa_opt_use_gpu", True))
         opt_cols = bool(getattr(wm, "qa_opt_colliders", True))
 
@@ -7298,29 +7242,43 @@ class VIEW3D_OT_ClothQaOptStartRun(bpy.types.Operator):
             sys.executable,
             str(opt_py),
             "--parts", str(parts_p),
-            "--cloth", focus,
             "--exam", str(exam_ref),
             "--anim-dir", str(env["anim_dir"]),
             "--trials", str(trials),
+            "--rounds", str(rounds),
             "--stage1-backend", stage1_be,
+            "--vis-backend", "auto",
+            "--stage1-vis-cams", stage1_cams,
             "--out-dir", str(out_dir),
             "--progress-json", str(prog_json),
             "--blender-exe", str(bpy.app.binary_path),
             "--opt-colliders", "auto" if opt_cols else "off",
         ] + _get_extra_runner_args()
-        if prof_ref and prof_ref != "AUTO":
-            cmd.extend(["--profile", prof_ref])
+        if _USER_DATA_DIR is not None:
+            cmd.extend(["--user-profiles-dir", str(_USER_DATA_DIR / "score_profiles")])
+        if chain_mode:
+            cmd.extend(["--chain-domains", chain_spec or "auto"])
+            if bool(getattr(wm, "qa_opt_chain_calibrate", False)):
+                cmd.append("--chain-calibrate")
+        else:
+            cmd.extend(["--cloth", focus])
+            if prof_ref and prof_ref != "AUTO":
+                cmd.extend(["--profile", prof_ref])
         if not use_gpu:
             cmd.append("--no-gpu")
 
-        log_f = open(out_dir / "opt_run.log", "w", encoding="utf-8")
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        _OPT_BG_PROC = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, creationflags=creationflags)
+        with open(out_dir / "opt_run.log", "w", encoding="utf-8") as log_f:
+            _OPT_BG_PROC = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, creationflags=creationflags)
         _OPT_BG_PROGRESS_FILE = prog_json
         _OPT_BG_OUT_DIR = out_dir
-        be_lbl = "OpenCL GPU" if stage1_be in ("auto", "gpu") and env.get("opencl_ok") else "多核 CPU"
-        _OPT_BG_STATUS = f"0% · 已启动后台 {be_lbl} 炼丹进程..."
-        _OPT_LAST_STATUS = f"后台炼丹已启动：{_cloth_label(focus)}（{trials}组 · {be_lbl}）"
+        be_lbl = "OpenCL 全显存" if stage1_be in ("auto", "gpu") and env.get("opencl_ok") else "多核 CPU"
+        if chain_mode:
+            _OPT_BG_STATUS = f"0% · 已启动多域接力 ({chain_spec or 'auto'})..."
+            _OPT_LAST_STATUS = f"多域接力已启动：{chain_spec or 'auto'}（{trials}组×{rounds}轮 · {be_lbl}）"
+        else:
+            _OPT_BG_STATUS = f"0% · 已启动后台 {be_lbl} 炼丹进程..."
+            _OPT_LAST_STATUS = f"后台炼丹已启动：{_cloth_label(focus)}（{trials}组×{rounds}轮 · {be_lbl}）"
         bpy.app.timers.register(_opt_bg_timer, first_interval=1.2)
         self.report({"INFO"}, _OPT_LAST_STATUS)
         return {"FINISHED"}
@@ -7346,135 +7304,61 @@ class VIEW3D_OT_ClothQaOptStopRun(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class VIEW3D_PT_ClothQaAutoOpt(bpy.types.Panel):
-    bl_label = "自动进化炼丹"
-    bl_idname = "VIEW3D_PT_ClothQaAutoOpt"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Cloth QA"
-    bl_order = 5
-    bl_options = {"DEFAULT_CLOSED"}
+class VIEW3D_OT_ClothQaRunMultiCompare(bpy.types.Operator):
+    bl_idname = "cloth_qa.run_multi_compare"
+    bl_label = "全模型并排开播"
+    bl_description = "把 2~4 套皮肤包的全部布料域各自独立仿真并横向并排同屏播放（不偷懒镜像、时间轴同步、独立头顶标签）"
+    bl_options = set()
 
-    def draw(self, context):
-        layout = self.layout
+    def execute(self, context):
+        scene = context.scene
         wm = context.window_manager
+        raw_paths = [
+            _clean_path(getattr(scene, "qa_source_parts", "")),
+            _clean_path(getattr(wm, "qa_multi_parts_2", "")),
+            _clean_path(getattr(wm, "qa_multi_parts_3", "")),
+            _clean_path(getattr(wm, "qa_multi_parts_4", "")),
+        ]
+        parts_list = [p for p in raw_paths if p is not None and p.is_file()]
+        if len(parts_list) < 2:
+            self.report({"ERROR"}, "请至少选好主控模型包和 1 个额外方案包（共 2~4 套 .partsbnd.dcx）")
+            return {"CANCELLED"}
+        clips_spec, skel_path, _, _ = _resolve_selected_dict_clips(scene)
+        if not clips_spec:
+            clips_spec = "a000_000000:1,a000_020300:1"
+        host = _DictHostProxy(globals()) if __name__ == "__main__" else (sys.modules.get(__name__) or _DictHostProxy(globals()))
+        ok, msg = _multi_cmp_mod.run_multi_compare_from_parts(
+            host=host,
+            scene=scene,
+            parts_paths=parts_list,
+            clips_spec=clips_spec,
+            run_radar=bool(getattr(scene, "qa_dict_run_radar", False)),
+            skel_path=skel_path,
+        )
+        if not ok:
+            self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class VIEW3D_OT_ClothQaClearMultiCompare(bpy.types.Operator):
+    bl_idname = "cloth_qa.clear_multi_compare"
+    bl_label = "清空多方案并排"
+    bl_description = "移除同屏并排的所有额外方案模型与头顶编号，恢复单模型查看"
+    bl_options = set()
+
+    def execute(self, context):
         scene = context.scene
         state = _QA_CACHE.get(scene.name)
+        host = _DictHostProxy(globals()) if __name__ == "__main__" else (sys.modules.get(__name__) or _DictHostProxy(globals()))
+        _multi_cmp_mod.clear_multi_compare(host, scene, state)
+        _tag_view3d_redraw()
+        self.report({"INFO"}, "已清空多方案并排模型")
+        return {"FINISHED"}
 
-        # 1. Result shelf selector (AI-first workflow)
-        rbox = layout.box()
-        row_h = rbox.row(align=True)
-        row_h.label(text="炼丹结果展架 (Top 3)", icon="SHADERFX")
-        row_h.operator("cloth_qa.opt_refresh_runs", text="", icon="FILE_REFRESH")
-        row_h.operator("cloth_qa.opt_open_report", text="报告", icon="TEXT")
-        rbox.prop(wm, "qa_opt_run_select", text="")
 
-        run, _, _ = _get_selected_opt_run_and_champ(wm, 1)
-        if run is not None:
-            data = run["data"]
-            meta = data.get("meta") or {}
-            auth = data.get("authored_baseline") or {}
-            auth_sc = (auth.get("full_score") or {}).get("total_score", 0.0)
-            auth_gpu = auth.get("gpu_visibility") or {}
-            g_str = f" · GPU={auth_gpu.get('mean_vis_score', 0):.1f}/{auth_gpu.get('peak_vis_score', 0):.0f}" if auth_gpu else ""
-            rbox.label(
-                text=f"原文件基线：{auth_sc:.1f}分{g_str}（{meta.get('profile_name', '')}）",
-                icon="BOOKMARKS",
-            )
-
-            for ch in (data.get("champions") or [])[:3]:
-                rank = int(ch.get("champion_rank", 1))
-                fsc = ch.get("full_score") or {}
-                dims = fsc.get("dimensions") or {}
-                ov = ch.get("overrides") or {}
-                cgpu = ch.get("gpu_visibility") or {}
-                cbox = rbox.box()
-                cbox.label(
-                    text=f"#{rank} {ch.get('role_title', '')} · {fsc.get('total_score', 0):.2f}分 ({fsc.get('grade', '')})",
-                    icon="SOLO_ON" if rank == 2 else "OUTLINER_OB_LIGHT",
-                )
-                g_txt = f" | GPU:{cgpu.get('mean_vis_score', 0):.1f}/{cgpu.get('peak_vis_score', 0):.0f}" if cgpu else ""
-                cbox.label(
-                    text=f"穿:{dims.get('anti_clip', 0):.0f} 飘:{dims.get('liveliness', 0):.0f} 稳:{dims.get('stability', 0):.0f} 形:{dims.get('silhouette', 0):.0f}{g_txt}"
-                )
-                cbox.label(
-                    text=f"阻尼{ov.get('damping', 0):.4f} 拉{ov.get('stretch_scale', 1):.2f} 弯{ov.get('bend_scale', 1):.2f} 限{ov.get('lr_scale', 1):.2f} 重{ov.get('gravity_scale', 1):.2f}"
-                )
-                tm_min_b = float(ov.get("tm_min_blend", 0.0))
-                tm_max_b = float(ov.get("tm_max_blend", 0.0))
-                rot_b = float(ov.get("tm_rot_max_blend", 0.0)) if ov.get("tm_rot_enable") else 0.0
-                cbox.label(
-                    text=f"TM平移:{tm_min_b:.2f}→{tm_max_b:.2f} | 急转护航:0→{rot_b:.2f}"
-                )
-                c_patches = ov.get("collider_patches") or []
-                if c_patches:
-                    cbox.label(text=f"碰撞体：已镜像微调 {len(c_patches)} 个胶囊（开碰撞线框可见）", icon="MESH_CAPSULE")
-                row_btn = cbox.row(align=True)
-                op_ab = row_btn.operator("cloth_qa.opt_compare_champion", text="A/B对比", icon="MOD_MIRROR")
-                op_ab.champion_rank = rank
-                op_fill = row_btn.operator("cloth_qa.opt_fill_champion", text="填滑条", icon="PASTEDOWN")
-                op_fill.champion_rank = rank
-                op_me3 = row_btn.operator("cloth_qa.opt_export_me3_copy", text="存ME3副本", icon="EXPORT")
-                op_me3.champion_rank = rank
-                evs = (cgpu.get("top5_events") or [])[:3]
-                if evs and state is not None:
-                    row_ev = cbox.row(align=True)
-                    row_ev.label(text="看穿帮:")
-                    for ev in evs:
-                        pk_f = int(ev.get("peak_frame", 0))
-                        cam_i = int(ev.get("worst_cam_idx", -1))
-                        op_ev = row_ev.operator("cloth_qa.jump_vis_event", text=f"f{pk_f}", icon="VIEW_CAMERA")
-                        op_ev.frame = pk_f
-                        op_ev.cam_idx = cam_i
-                        op_ev.force_aim = True
-        else:
-            rbox.label(text="暂无炼丹结果，可由 AI 命令行跑完后点刷新", icon="INFO")
-
-        if _OPT_LAST_STATUS:
-            srow = rbox.row(align=True)
-            srow.label(text=_OPT_LAST_STATUS, icon="CHECKMARK")
-            if _OPT_LAST_EXPORT_DIR:
-                srow.operator("cloth_qa.opt_open_export_dir", text="", icon="FILE_FOLDER")
-
-        # 2. Compact manual launch entry (non-blocking background process)
-        lbox = layout.box()
-        lbox.label(text="手动发起后台炼丹（v3.5.0 OpenCL GPU 加速）", icon="PLAY")
-        env = check_runtime_env()
-        focus = state.get("focus_cloth", "") if state else ""
-        lbox.label(text=f"当前目标：{_cloth_label(focus) if focus else '请先在顶部吸管戳选单部位'}")
-        if env.get("opencl_ok"):
-            lbox.label(text=f"初试加速显卡：{env['opencl_device']}", icon="CHECKMARK")
-        else:
-            lbox.label(text="未检测到 OpenCL GPU，初试将自动使用多核 CPU", icon="INFO")
-        if not env.get("optuna_ok"):
-            orow = lbox.row(align=True)
-            orow.label(text="未装 Optuna（将用 NumPy 兜底）", icon="INFO")
-            if _EXT_PACKAGE:
-                orow.operator("cloth_qa.install_optuna", text="一键安装", icon="IMPORT")
-
-        col_l = lbox.column(align=False)
-        col_l.prop(wm, "qa_opt_exam_select", text="考卷")
-        col_l.prop(wm, "qa_opt_profile_select", text="评分卡")
-        col_l.prop(wm, "qa_opt_stage1_backend", text="初试引擎")
-        row_t = col_l.row(align=True)
-        row_t.prop(wm, "qa_opt_trials", text="初试组数")
-        row_t.prop(wm, "qa_opt_use_gpu", text="GPU 14机位复试", toggle=True)
-        row_p = col_l.row(align=True)
-        cur_tr = int(getattr(wm, "qa_opt_trials", 300))
-        for tr_v, tr_lbl in ((150, "150组(快扫)"), (300, "300组(GPU推荐)"), (480, "480组(GPU深炼)")):
-            op_tr = row_p.operator("cloth_qa.opt_set_trials", text=tr_lbl, depress=(cur_tr == tr_v))
-            op_tr.trials = tr_v
-        col_l.prop(wm, "qa_opt_colliders", text="同时联合优化碰撞体（左右镜像+防鼓包）")
-
-        running = (_OPT_BG_PROC is not None and _OPT_BG_PROC.poll() is None)
-        if running:
-            lbox.label(text=_OPT_BG_STATUS or "后台炼丹运行中...", icon="TIME")
-            lbox.operator("cloth_qa.opt_stop_run", text="停止后台炼丹", icon="CANCEL")
-        else:
-            row_run = lbox.row()
-            row_run.enabled = bool(focus)
-            row_run.operator("cloth_qa.opt_start_run", text="启动后台炼丹（不卡视口）", icon="PLAY")
-
+# [Gemini-Web] Auto-Evolution UI Panel moved to qa_ui_panels.py
 
 _ALL_CLASSES = [
     VIEW3D_OT_ClothQaSetShading,
@@ -7488,6 +7372,7 @@ _ALL_CLASSES = [
     VIEW3D_OT_ClothQaSetGameCamPreset,
     VIEW3D_OT_ClothQaRefreshVis,
     VIEW3D_OT_ClothQaRunVisScan,
+    VIEW3D_OT_ClothQaRunStructureAudit,
     VIEW3D_OT_ClothQaJumpVisEvent,
     VIEW3D_OT_ClothQaRunDictAction,
     VIEW3D_OT_ClothQaReloadDicts,
@@ -7497,6 +7382,8 @@ _ALL_CLASSES = [
     VIEW3D_OT_ClothQaTuneRefresh,
     VIEW3D_OT_ClothQaTuneMakeAB,
     VIEW3D_OT_ClothQaClearAB,
+    VIEW3D_OT_ClothQaRunMultiCompare,
+    VIEW3D_OT_ClothQaClearMultiCompare,
     VIEW3D_OT_ClothQaTuneReset,
     VIEW3D_OT_ClothQaTuneReadAuthored,
     VIEW3D_OT_ClothQaTuneTmPreset,
@@ -7511,15 +7398,13 @@ _ALL_CLASSES = [
     VIEW3D_OT_ClothQaOptCompareChampion,
     VIEW3D_OT_ClothQaOptExportMe3Copy,
     VIEW3D_OT_ClothQaOptOpenExportDir,
+    VIEW3D_OT_ClothQaOptOpenChainReport,
+    VIEW3D_OT_ClothQaOptOpenChainMe3,
+    VIEW3D_OT_ClothQaOptLoadChainAsB,
     VIEW3D_OT_ClothQaOptSetTrials,
     VIEW3D_OT_ClothQaOptStartRun,
     VIEW3D_OT_ClothQaOptStopRun,
-    VIEW3D_PT_ClothQaHeader,
-    VIEW3D_PT_ClothQaObserve,
-    VIEW3D_PT_ClothQaAnims,
-    VIEW3D_PT_ClothQaTuning,
-    VIEW3D_PT_ClothQaCameraAB,
-    VIEW3D_PT_ClothQaAutoOpt,
+    *_ui_panels_mod.PANEL_CLASSES,
 ]
 
 
@@ -7532,6 +7417,20 @@ def _unregister_qa_ui():
         except Exception:
             pass
     _REGISTERED_CLASSES.clear()
+    for _old_name in (
+        "VIEW3D_PT_ClothQaHeader",
+        "VIEW3D_PT_ClothQaObserve",
+        "VIEW3D_PT_ClothQaAnims",
+        "VIEW3D_PT_ClothQaTuning",
+        "VIEW3D_PT_ClothQaCameraAB",
+        "VIEW3D_PT_ClothQaAutoOpt",
+    ):
+        old = getattr(bpy.types, _old_name, None)
+        if old is not None:
+            try:
+                bpy.utils.unregister_class(old)
+            except Exception:
+                pass
     # Also unregister by name in case module was reloaded
     for cls in reversed(_ALL_CLASSES):
         old = getattr(bpy.types, cls.__name__, None)
@@ -7540,20 +7439,21 @@ def _unregister_qa_ui():
                 bpy.utils.unregister_class(old)
             except Exception:
                 pass
-    for pname in list(_REGISTERED_PROPS) + list(_WM_TUNE_KEYS):
+    for pname in list(_REGISTERED_PROPS) + list(_SCENE_ALL_PROP_KEYS):
         if hasattr(bpy.types.Scene, pname):
             try:
                 delattr(bpy.types.Scene, pname)
             except Exception:
                 pass
     _REGISTERED_PROPS.clear()
-    for pname in list(_REGISTERED_WM_PROPS) + list(_WM_TUNE_KEYS):
+    for pname in list(_REGISTERED_WM_PROPS) + list(_WM_ALL_PROP_KEYS):
         if hasattr(bpy.types.WindowManager, pname):
             try:
                 delattr(bpy.types.WindowManager, pname)
             except Exception:
                 pass
     _REGISTERED_WM_PROPS.clear()
+    _ui_panels_mod.bind_host(None)
 
 
 def unregister_qa_ui():
@@ -7561,12 +7461,38 @@ def unregister_qa_ui():
     _unregister_qa_ui()
 
 
+_OPT_SIMPLE_TIER_PRESETS: dict[str, tuple[int, int, str, str]] = {
+    "FAST": (300, 1, "6", "auto"),
+    "STANDARD": (720, 1, "6", "auto"),
+    "REFINE": (720, 2, "6", "auto"),
+}
+
+_OPT_HIDDEN_DEFAULTS: dict[str, bool] = {
+    "qa_opt_use_gpu": True,
+    "qa_opt_colliders": True,
+    "qa_opt_chain_calibrate": False,
+}
+
+
+def _on_opt_simple_tier_change(self, context):
+    tier = getattr(self, "qa_opt_simple_tier", "STANDARD")
+    tr, rd, cams, be = _OPT_SIMPLE_TIER_PRESETS.get(tier, (720, 1, "6", "auto"))
+    self.qa_opt_trials = tr
+    self.qa_opt_rounds = rd
+    self.qa_opt_stage1_vis_cams = cams
+    self.qa_opt_stage1_backend = be
+    for k, dv in _OPT_HIDDEN_DEFAULTS.items():
+        setattr(self, k, dv)
+
+
 def register_qa_ui(force: bool = False):
     if _REGISTERED_CLASSES and not force:
+        _bind_ui_host()
         if not _ANIM_DB["categories"]:
             _reload_anim_dicts()
         return
     _unregister_qa_ui()
+    _bind_ui_host()
 
     props = {
         "qa_play_speed": FloatProperty(
@@ -7637,6 +7563,11 @@ def register_qa_ui(force: bool = False):
             description="用显卡原生深度缓冲直接画出双面穿模高亮（布料穿身=深红，布料互穿=橙红），0 毫秒实时跟随镜头，60fps 不掉帧",
             default=True, update=_on_ui_prop_change,
         ),
+        "qa_show_struct_audit": BoolProperty(
+            name="显示结构体检标注",
+            description="在 3D 视口用显卡实时标亮结构预检发现的疑似误钉 OP[5] 暗桩（亮品红点）、模拟网稀疏列距（亮黄线）与渲染网超长切弦边（橙线）",
+            default=False, update=_on_ui_prop_change,
+        ),
         "qa_show_hits_body": BoolProperty(
             name="布料穿身(深红)",
             description="高危轨道：显示布料和身体/腿/手臂之间的双面穿模（包含扎出来的身体面，避免被反向挡住）",
@@ -7665,6 +7596,17 @@ def register_qa_ui(force: bool = False):
         "qa_ab_show_badges": BoolProperty(
             name="头顶显示 A / B 标识",
             description="在「左右并排」模式下，在两个角色头顶画始终面向你当前视角的 A（蓝标）/ B（橙标），无论转正面还是背面都不会看反",
+            default=True, update=_on_ui_prop_change,
+        ),
+        "qa_multi_offset": FloatProperty(
+            name="多方案横排间距(m)",
+            description="多方案全模型并排对比时，每套相邻角色之间的横向间距（米）",
+            default=1.25, min=0.50, max=3.50, step=5, precision=2,
+            update=_on_ui_prop_change,
+        ),
+        "qa_multi_show_badges": BoolProperty(
+            name="多方案头顶编号",
+            description="在多方案并排模式下，于每套模型头顶绘制始终面向相机的彩色编号与短名称标签（全局唯一句柄无重影）",
             default=True, update=_on_ui_prop_change,
         ),
         "qa_gamecam_dist": FloatProperty(
@@ -7931,12 +7873,43 @@ def register_qa_ui(force: bool = False):
             name="一键 A/B 对比方案",
             description="选择一键生成哪组同屏对比（修改下拉框不占撤销点，点击生成后按 1 下 Ctrl+Z 即可同步撤回布料和选项）",
             items=TUNE_AB_PRESETS,
-            default="TUNE_VS_BASE",
+            default="DUAL_PARTS",
         ),
         "qa_opt_run_select": EnumProperty(
             name="炼丹结果记录",
             description="选择最近一次自动进化炼丹生成的 candidates.json 结果包，下方立刻展示 #1/#2/#3 冠军卡",
             items=_opt_run_enum_items,
+        ),
+        "qa_opt_chain_select": EnumProperty(
+            name="多域串联接力记录",
+            description="选择最近一次 --chain-domains 生成的 chain_summary.json 多域接力汇总包",
+            items=_opt_chain_enum_items,
+        ),
+        "qa_opt_chain_mode": BoolProperty(
+            name="多域自动串联接力",
+            description="开启后按里层→外层顺序自动连续炼丹、每棒安全写回+0.0000mm对账并复查前序已锁定域防回退",
+            default=False,
+        ),
+        "qa_opt_chain_domains": StringProperty(
+            name="多域顺序",
+            description="填 auto 自动按贴身里层→外层排序，或手填逗号分隔域名（如 Skirt,MidSkirt,RearCape）",
+            default="auto",
+        ),
+        "qa_opt_chain_calibrate": BoolProperty(
+            name="棒前量体校准",
+            description="多域接力中每棒开炼前自动执行量体校准并生成专属评分卡（每棒增加约 5~10 秒）",
+            default=False,
+        ),
+        "qa_opt_stage1_vis_cams": EnumProperty(
+            name="初试视觉机位",
+            description="v3.8 初试阶段在显存内直接渲染的真实镜头数量（推荐 6 机位：4 近景特写含左右斜前 + 正前/正后实战，消除初复试代理落差）",
+            items=[
+                ("6", "6 机位直筛（v3.8 推荐）", "4 近景特写 + 正前/正后实战，几乎零耗时且冠军质量最佳"),
+                ("4", "4 机位快筛", "正背特写 + 正前后实战"),
+                ("14", "14 机位全开", "初试即全开 14 机位全景视觉直筛"),
+                ("0", "关闭（纯几何初试）", "仅复试阶段跑 OpenCL 14 机位"),
+            ],
+            default="6",
         ),
         "qa_opt_exam_select": EnumProperty(
             name="炼丹考卷",
@@ -7960,18 +7933,57 @@ def register_qa_ui(force: bool = False):
         ),
         "qa_opt_trials": IntProperty(
             name="初试组数",
-            description="初试短卷海选的参数组数（CPU 推荐 150 组，OpenCL GPU 推荐 300 组，精炼可拉到 480 组）",
-            default=300, min=32, max=600,
+            description="初试海选的参数组数（CPU 快扫可设 150~300 组；OpenCL GPU 推荐 v3.8 完整精雕 720 组）",
+            default=720, min=32, max=1200,
+        ),
+        "qa_opt_rounds": IntProperty(
+            name="精炼轮数",
+            description="v3.8 闭环多轮精炼次数：1=单轮精雕；2=推荐（复用显存缓存围绕第1轮全卷冠军缩圈联合精磨）；3=极限精磨（涨分 <0.30 自动早停）",
+            default=1, min=1, max=3,
         ),
         "qa_opt_use_gpu": BoolProperty(
             name="启用 GPU 14 机位复试",
-            description="开启后对复试晋级方案跑无头 Blender 14 机位显眼度扫描，精准过滤玩家看不见的隐形穿模",
+            description="开启后在显存内直接执行 OpenCL 14 机位视觉评分（0 落盘；无 OpenCL 时自动兜底 Blender 渲染），精准过滤玩家看不见的隐形穿模",
             default=True,
         ),
         "qa_opt_colliders": BoolProperty(
             name="联合优化碰撞体",
             description="开启后自动把启用的胶囊/球碰撞体按人体部位镜像分组，与物理参数一起联合进化，并用站立防鼓包红线防止吹成气球",
             default=True,
+        ),
+        "qa_ui_show_observe_adv": BoolProperty(
+            name="更多相机与透视细调",
+            description="展开/收起相机距离、FOV、热力图与碰撞体细粒度开关",
+            default=False,
+        ),
+        "qa_opt_simple_tier": EnumProperty(
+            name="炼丹档位",
+            description="用大白话档位快速映射底层初试组数与轮数（不改变 CLI 后端默认接口）",
+            items=[
+                ("FAST", "快筛 (300组×1轮)", "快速试跑一轮，适合先看方向"),
+                ("STANDARD", "标准 (720组×1轮 · 推荐)", "与 v3.8 推荐配置一致"),
+                ("REFINE", "精炼 (720组×2轮)", "复用显存缓存进行第二轮缩圈精磨"),
+            ],
+            default="STANDARD",
+            update=_on_opt_simple_tier_change,
+        ),
+        "qa_multi_parts_2": StringProperty(
+            name="方案 2 模型包",
+            description="多方案全模型并排对比的第 2 套 .partsbnd.dcx 皮肤包路径",
+            default="",
+            subtype="FILE_PATH",
+        ),
+        "qa_multi_parts_3": StringProperty(
+            name="方案 3 模型包",
+            description="多方案全模型并排对比的第 3 套 .partsbnd.dcx 皮肤包路径（可选）",
+            default="",
+            subtype="FILE_PATH",
+        ),
+        "qa_multi_parts_4": StringProperty(
+            name="方案 4 模型包",
+            description="多方案全模型并排对比的第 4 套 .partsbnd.dcx 皮肤包路径（可选）",
+            default="",
+            subtype="FILE_PATH",
         ),
     }
 
@@ -8020,9 +8032,14 @@ def _infer_pair_cloths(pname: str, a_list: list[int], b_list: list[int], by_idx:
             names.add(m["clothName"])
     if not names:
         low = pname.lower()
-        for cn in _CLOTH_CN_NAMES:
-            short = cn.replace("FK_", "").lower()
-            if short in low:
+        for m in by_idx.values():
+            if not m.get("isCloth"):
+                continue
+            cn = str(m.get("clothName", "") or "")
+            if not cn:
+                continue
+            c_low = cn.lower()
+            if c_low in low or (len(c_low) >= 4 and c_low.split("_")[-1] in low):
                 names.add(cn)
     return names
 
@@ -8114,6 +8131,9 @@ def load_qa_scene(
         "tune_dirty": False,
         "authored_by_cloth": {},
         "cloth_meta_a": {},
+        "structure_audits": {},
+        "lo_texture_audit": None,
+        "multi_compare": None,
         "totalFrames": nF,
         "base_fps": base_fps,
         "clips": meta.get("clips", []),
@@ -8193,15 +8213,17 @@ def load_qa_scene(
         state["char_top_pos"] = None
 
     # 2. Load sim wireframes, telemetry, colliders (+pR shells), LR needles
-    all_cnames = [cl["name"] for cl in meta["cloths"]]
-    pref_cols = {"FK_Skirt", "FK_ShoulderCape"}
-    if any(cn in pref_cols for cn in all_cnames):
-        focus_col_cloths = pref_cols
-    else:
-        focus_col_cloths = set(all_cnames[:2])
+    ranked_cloths = sorted(
+        meta["cloths"],
+        key=lambda cl: (int(cl.get("numParticles", 0)), int(cl.get("numColliders", 0))),
+        reverse=True,
+    )
+    focus_col_cloths = {cl["name"] for cl in ranked_cloths[:2]}
     for cl in meta["cloths"]:
         cname = cl["name"]
         state["cloth_meta_a"][cname] = cl
+        if isinstance(cl.get("structureAudit"), dict):
+            state["structure_audits"][cname] = cl["structureAudit"]
         ai = _extract_authored_cloth_info(cl)
         if ai is not None:
             state["authored_by_cloth"][cname] = ai
@@ -8431,6 +8453,27 @@ def load_qa_ab(
         "saved": save_blend_path,
     })
     return res_a
+
+
+def load_qa_multi_compare(
+    qa_dirs,
+    labels=None,
+    scene_name: str = "ClothQA_Multi",
+    offset_x: float = 1.25,
+    save_blend_path: str = "",
+    reset_file: bool = True,
+):
+    """Load 2..4 full-domain QA directories side-by-side in one synchronized Blender scene (v3.8.1). [Antigravity]"""
+    host = _DictHostProxy(globals()) if __name__ == "__main__" else (sys.modules.get(__name__) or _DictHostProxy(globals()))
+    return _multi_cmp_mod.load_qa_multi_compare(
+        host=host,
+        qa_dirs=qa_dirs,
+        labels=labels,
+        scene_name=scene_name,
+        offset_x=offset_x,
+        save_blend_path=save_blend_path,
+        reset_file=reset_file,
+    )
 
 
 def aim_camera_and_render(scene, cam_loc, target_loc, out_png: str, res=(720, 900)):

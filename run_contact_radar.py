@@ -110,17 +110,16 @@ def main():
     if args.pairs:
         pairs_cfg = json.loads(Path(args.pairs).read_text(encoding="utf-8"))
     else:
-        leg_ids = [m["meshIndex"] for m in meta["meshes"] if not m["isCloth"] and ("skin" in m["material"] or "leg_op" in m["material"])]
-        arm_ids = [m["meshIndex"] for m in meta["meshes"] if not m["isCloth"] and ("arm" in m["material"] or "body_op" in m["material"] or "body_cut" in m["material"])]
+        static_ids = [m["meshIndex"] for m in meta["meshes"] if not m["isCloth"]]
         pairs_cfg = []
-        if "FK_Skirt" in by_cloth and leg_ids:
-            pairs_cfg.append({"name": "Skirt_vs_LegsShoes", "a": [by_cloth["FK_Skirt"]], "b": leg_ids})
-        if "FK_Skirt" in by_cloth and "FK_RearCape" in by_cloth:
-            pairs_cfg.append({"name": "Skirt_vs_RearCape", "a": [by_cloth["FK_Skirt"]], "b": [by_cloth["FK_RearCape"]]})
-        if "FK_ShoulderCape" in by_cloth and arm_ids:
-            pairs_cfg.append({"name": "ShoulderCape_vs_ArmsBody", "a": [by_cloth["FK_ShoulderCape"]], "b": arm_ids})
-        if "FK_MidSkirt" in by_cloth and leg_ids:
-            pairs_cfg.append({"name": "MidSkirt_vs_Legs", "a": [by_cloth["FK_MidSkirt"]], "b": leg_ids})
+        cloth_names = list(by_cloth.keys())
+        for cn in cloth_names:
+            if static_ids:
+                pairs_cfg.append({"name": f"{cn}_vs_Body", "a": [by_cloth[cn]], "b": static_ids})
+        for i in range(len(cloth_names)):
+            for j in range(i + 1, len(cloth_names)):
+                ca, cb = cloth_names[i], cloth_names[j]
+                pairs_cfg.append({"name": f"{ca}_vs_{cb}", "a": [by_cloth[ca]], "b": [by_cloth[cb]]})
 
     cache = {}
     def get_tris_frames(mesh_ids):

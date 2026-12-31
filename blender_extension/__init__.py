@@ -1,4 +1,4 @@
-"""Blender 4.2+ / 5.x Extension entry for Nightreign Cloth QA Workshop (v3.5.0)."""
+"""Blender 4.2+ / 5.x Extension entry for Nightreign Cloth QA Workshop (v3.8.0)."""
 from __future__ import annotations
 
 import os
@@ -269,6 +269,13 @@ class ClothQaAddonPreferences(bpy.types.AddonPreferences):
         default="",
         update=_on_pref_path_changed,
     )
+    extra_opt_runs_dir: StringProperty(
+        name="附加炼丹结果目录 (可选)",
+        description="可选：额外扫描指定目录中的炼丹结果（例如外部命令行生成的 _qa_opt_runs 文件夹），让「AI 成果验收」面板展架与 OPT_CHAMPION 对比自动发现",
+        subtype="DIR_PATH",
+        default="",
+        update=_on_pref_path_changed,
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -353,6 +360,7 @@ class ClothQaAddonPreferences(bpy.types.AddonPreferences):
         abox = layout.box()
         abox.prop(self, "show_advanced", icon="TRIA_DOWN" if self.show_advanced else "TRIA_RIGHT", emboss=False)
         if self.show_advanced:
+            abox.prop(self, "extra_opt_runs_dir")
             abox.prop(self, "libs_dir")
             abox.prop(self, "res_dir")
             abox.prop(self, "oodle_path")

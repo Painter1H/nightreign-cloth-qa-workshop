@@ -230,6 +230,8 @@ def run_14cam_visibility_scan(
         "peak_score": 0.0,
         "peak_frame": 0,
         "frame_scores": np.zeros(nF, dtype=np.float32),
+        "frame_body_scores": np.zeros(nF, dtype=np.float32),
+        "frame_cloth_raw_scores": np.zeros(nF, dtype=np.float32),
         "frame_body_px": np.zeros(nF, dtype=np.int32),
         "frame_cloth_px": np.zeros(nF, dtype=np.int32),
         "frame_worst_cam": np.full(nF, -1, dtype=np.int16),
@@ -492,6 +494,8 @@ def run_14cam_visibility_scan(
 
     # Aggregate per-frame & per-pair visibility metrics
     frame_scores = np.zeros(nF, dtype=np.float32)
+    frame_body_scores = np.zeros(nF, dtype=np.float32)
+    frame_cloth_raw_scores = np.zeros(nF, dtype=np.float32)
     frame_body_px = np.zeros(nF, dtype=np.int32)
     frame_cloth_px = np.zeros(nF, dtype=np.int32)
     frame_worst_cam = np.full(nF, -1, dtype=np.int16)
@@ -512,12 +516,25 @@ def run_14cam_visibility_scan(
     cloth_mask = (pair_tracks == 1)
 
     # Weighted pixel tensor: [n_act, n_cams, n_pairs]
-    w_px = vis_px.astype(np.float32) * cam_weights[None, :, None] * pair_track_weights[None, None, :]
+    raw_cam_px = vis_px.astype(np.float32) * cam_weights[None, :, None]
+    w_px = raw_cam_px * pair_track_weights[None, None, :]
 
-    # Per-frame global readout (O(1) lookup during 60fps playback)
+    # Per-frame global readout (O(1) lookup during 60fps playback) + Track A/B split (v3.6) [Antigravity]
     cam_tot_w = w_px.sum(axis=2)  # [n_act, n_cams]
+    cam_body_w = raw_cam_px[:, :, body_mask].sum(axis=2) if np.any(body_mask) else None
+    cam_cloth_raw_w = raw_cam_px[:, :, cloth_mask].sum(axis=2) if np.any(cloth_mask) else None
     pair_tot_w = w_px.sum(axis=1) # [n_act, n_pairs]
     for f_slot, fr in enumerate(active_frame_list):
+        if cam_body_w is not None:
+            cb_row = cam_body_w[f_slot]
+            cb_max = float(cb_row.max())
+            if cb_max > 0.0:
+                frame_body_scores[fr] = round(cb_max + 0.15 * float(cb_row.sum()), 1)
+        if cam_cloth_raw_w is not None:
+            cc_row = cam_cloth_raw_w[f_slot]
+            cc_max = float(cc_row.max())
+            if cc_max > 0.0:
+                frame_cloth_raw_scores[fr] = round(cc_max + 0.15 * float(cc_row.sum()), 1)
         c_row = cam_tot_w[f_slot]
         best_c = int(np.argmax(c_row))
         best_c_val = float(c_row[best_c])
@@ -629,6 +646,8 @@ def run_14cam_visibility_scan(
         "peak_score": round(peak_sc_global, 1),
         "peak_frame": peak_fr_global,
         "frame_scores": frame_scores,
+        "frame_body_scores": frame_body_scores,
+        "frame_cloth_raw_scores": frame_cloth_raw_scores,
         "frame_body_px": frame_body_px,
         "frame_cloth_px": frame_cloth_px,
         "frame_worst_cam": frame_worst_cam,

@@ -36,6 +36,50 @@ def _flver_to_blender_coords(arr_f32: np.ndarray) -> np.ndarray:
     return out
 
 
+def _compute_cvar05(arr: np.ndarray) -> float:
+    """Conditional Value-at-Risk (mean of worst 5% frames) for tail-risk visibility scoring (v3.8). [Antigravity]"""
+    if arr.size == 0:
+        return 0.0
+    k = max(1, int(np.ceil(0.05 * arr.size)))
+    if k >= arr.size:
+        return float(arr.mean())
+    part = np.partition(arr, arr.size - k)[arr.size - k :]
+    return float(part.mean())
+
+
+def _compute_streak_event_stats(
+    arr: np.ndarray,
+    frame_stride: int,
+    idle_floor: float = 0.0,
+) -> Tuple[float, float, int]:
+    """Compute sustained visible-clipping event score (runs >= ~67ms / 4 frames at 60Hz),
+    ignoring isolated 1-frame flickers so scoring aligns with human perception (v3.8). [Antigravity]"""
+    n = int(arr.size)
+    if n == 0:
+        return 0.0, 0.0, 0
+    min_run = max(2, int(round(4.0 / max(1, int(frame_stride)))))
+    thresh = max(8.0, float(idle_floor) * 1.6)
+    mask = arr >= thresh
+    sustained_sum = 0.0
+    sustained_cnt = 0
+    event_cnt = 0
+    i = 0
+    while i < n:
+        if not mask[i]:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and mask[j]:
+            j += 1
+        run_len = j - i
+        if run_len >= min_run:
+            sustained_sum += float(arr[i:j].sum())
+            sustained_cnt += run_len
+            event_cnt += 1
+        i = j
+    return sustained_sum / n, sustained_cnt / n, event_cnt
+
+
 def _load_qah2_hits(
     bin_path: Path,
     valid_mesh_ids: set[int],
@@ -211,22 +255,71 @@ def main() -> int:
             focus_cloth=target_cloth,
         )
         f_scores = scan["frame_scores"]
+        f_body_scores = scan.get("frame_body_scores", f_scores)
+        f_cloth_raw_scores = scan.get("frame_cloth_raw_scores", np.zeros_like(f_scores))
         f_body_px = scan["frame_body_px"]
         f_cloth_px = scan["frame_cloth_px"]
         # Normalize mean over actually sampled frames so stride=1 and stride=2 share the exact same scale
         sampled_scores = f_scores[::frame_stride]
+        sampled_b_sc = f_body_scores[::frame_stride]
+        sampled_c_raw_sc = f_cloth_raw_scores[::frame_stride]
         sampled_bpx = f_body_px[::frame_stride]
         sampled_cpx = f_cloth_px[::frame_stride]
-        # Compute idle vs motion visibility split (for separating static collar noise from combat clipping)
+        # Compute idle vs motion visibility split + per-clip GPU visibility breakdown (v3.6) [Antigravity]
         idle_mask = np.zeros(nF, dtype=bool)
+        per_clip_gpu: Dict[str, Dict[str, Any]] = {}
         for cl in state.get("clips", []):
-            if str(cl.get("name", "")) == "a000_000000" or bool(cl.get("is_idle", False)):
-                s_f = max(0, int(cl.get("startFrame", 0)))
-                e_f = min(nF, s_f + int(cl.get("frames", cl.get("numFrames", 0))))
+            cname = str(cl.get("name", ""))
+            s_f = max(0, int(cl.get("startFrame", 0)))
+            nf_c = int(cl.get("frames", cl.get("numFrames", 0)))
+            e_f = min(nF, s_f + nf_c)
+            if cname == "a000_000000" or bool(cl.get("is_idle", False)):
                 idle_mask[s_f:e_f] = True
+            if e_f > s_f:
+                c_sl = f_scores[s_f:e_f:frame_stride]
+                c_bsl = f_body_scores[s_f:e_f:frame_stride]
+                c_csl = f_cloth_raw_scores[s_f:e_f:frame_stride]
+                if len(c_sl) > 0:
+                    per_clip_gpu[cname] = {
+                        "mean_vis_score": round(float(c_sl.mean()), 3),
+                        "peak_vis_score": round(float(c_sl.max()), 2),
+                        "mean_body_score": round(float(c_bsl.mean()), 3),
+                        "peak_body_score": round(float(c_bsl.max()), 2),
+                        "mean_cloth_raw_score": round(float(c_csl.mean()), 3),
+                        "peak_cloth_raw_score": round(float(c_csl.max()), 2),
+                        "frames": nf_c,
+                    }
         s_idle_mask = idle_mask[::frame_stride]
         idle_vis_mean = round(float(sampled_scores[s_idle_mask].mean()), 3) if np.any(s_idle_mask) else 0.0
         motion_vis_mean = round(float(sampled_scores[~s_idle_mask].mean()), 3) if np.any(~s_idle_mask) else round(float(sampled_scores.mean()) if len(sampled_scores) > 0 else 0.0, 3)
+
+        # v3.8 Tail-risk (CVaR_95) & sustained >=67ms streak event stats (per-clip + overall) [Antigravity]
+        idle_b_floor = float(sampled_b_sc[s_idle_mask].mean()) if np.any(s_idle_mask) else 0.0
+        idle_c_floor = float(sampled_c_raw_sc[s_idle_mask].mean()) if np.any(s_idle_mask) else 0.0
+        for cl in state.get("clips", []):
+            cname = str(cl.get("name", ""))
+            if cname not in per_clip_gpu:
+                continue
+            s_f = max(0, int(cl.get("startFrame", 0)))
+            nf_c = int(cl.get("frames", cl.get("numFrames", 0)))
+            e_f = min(nF, s_f + nf_c)
+            c_sl = f_scores[s_f:e_f:frame_stride]
+            c_bsl = f_body_scores[s_f:e_f:frame_stride]
+            c_csl = f_cloth_raw_scores[s_f:e_f:frame_stride]
+            st_all, st_r, _ = _compute_streak_event_stats(c_sl, frame_stride, idle_vis_mean)
+            st_b, st_br, _ = _compute_streak_event_stats(c_bsl, frame_stride, idle_b_floor)
+            st_c, _, _ = _compute_streak_event_stats(c_csl, frame_stride, idle_c_floor)
+            per_clip_gpu[cname]["cvar05_vis_score"] = round(_compute_cvar05(c_sl), 3)
+            per_clip_gpu[cname]["cvar05_body_score"] = round(_compute_cvar05(c_bsl), 3)
+            per_clip_gpu[cname]["cvar05_cloth_raw_score"] = round(_compute_cvar05(c_csl), 3)
+            per_clip_gpu[cname]["streak_event_score"] = round(st_all, 3)
+            per_clip_gpu[cname]["streak_body_event_score"] = round(st_b, 3)
+            per_clip_gpu[cname]["streak_cloth_raw_event_score"] = round(st_c, 3)
+            per_clip_gpu[cname]["streak_ge4_ratio"] = round(st_br, 4)
+
+        streak_all_sc, streak_all_ratio, streak_ev_cnt = _compute_streak_event_stats(sampled_scores, frame_stride, idle_vis_mean)
+        streak_b_sc, streak_b_ratio, _ = _compute_streak_event_stats(sampled_b_sc, frame_stride, idle_b_floor)
+        streak_c_sc, _, _ = _compute_streak_event_stats(sampled_c_raw_sc, frame_stride, idle_c_floor)
 
         results_by_id[cid] = {
             "ok": True,
@@ -240,13 +333,26 @@ def main() -> int:
             "body_visible_frames": int(scan["body_visible_frames"]) * frame_stride,
             "cloth_visible_frames": int(scan["cloth_visible_frames"]) * frame_stride,
             "mean_vis_score": round(float(sampled_scores.mean()) if len(sampled_scores) > 0 else 0.0, 3),
+            "mean_body_score": round(float(sampled_b_sc.mean()) if len(sampled_b_sc) > 0 else 0.0, 3),
+            "mean_cloth_raw_score": round(float(sampled_c_raw_sc.mean()) if len(sampled_c_raw_sc) > 0 else 0.0, 3),
             "idle_vis_score": idle_vis_mean,
             "motion_mean_vis_score": motion_vis_mean,
             "p95_vis_score": round(float(np.percentile(sampled_scores, 95)) if len(sampled_scores) > 0 else 0.0, 2),
+            "cvar05_vis_score": round(_compute_cvar05(sampled_scores), 3),
+            "cvar05_body_score": round(_compute_cvar05(sampled_b_sc), 3),
+            "cvar05_cloth_raw_score": round(_compute_cvar05(sampled_c_raw_sc), 3),
+            "streak_event_score": round(streak_all_sc, 3),
+            "streak_body_event_score": round(streak_b_sc, 3),
+            "streak_cloth_raw_event_score": round(streak_c_sc, 3),
+            "streak_ge4_ratio": round(streak_b_ratio, 4),
+            "streak_event_count": int(streak_ev_cnt),
             "peak_vis_score": round(float(scan["peak_score"]), 2),
+            "peak_body_score": round(float(sampled_b_sc.max()) if len(sampled_b_sc) > 0 else 0.0, 2),
+            "peak_cloth_raw_score": round(float(sampled_c_raw_sc.max()) if len(sampled_c_raw_sc) > 0 else 0.0, 2),
             "peak_frame": int(scan["peak_frame"]),
             "mean_body_px": round(float(sampled_bpx.mean()) if len(sampled_bpx) > 0 else 0.0, 2),
             "mean_cloth_px": round(float(sampled_cpx.mean()) if len(sampled_cpx) > 0 else 0.0, 2),
+            "per_clip": per_clip_gpu,
             "top5_events": scan.get("top5_events", []),
             "total_events": int(scan.get("total_events", 0)),
         }
