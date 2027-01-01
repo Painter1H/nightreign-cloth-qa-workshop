@@ -7,7 +7,7 @@
 .PARAMETER SmithboxDir
     Optional path to local Smithbox root folder (passed to runner_proj\build_runner.ps1 when compiling).
 .PARAMETER Version
-    Override manifest version (default: 3.8.1).
+    Override manifest version (default: 3.8.2).
 .PARAMETER SyncLocalBlender
     Optional switch: after building & auditing ZIP, sync files to local Blender installed extension directory and verify 3-way SHA256 equality (source == zip == local Blender).
 .PARAMETER BlenderExtDir
@@ -16,7 +16,7 @@
 param(
     [switch]$SkipBuildExe,
     [string]$SmithboxDir = "",
-    [string]$Version = "3.8.1",
+    [string]$Version = "3.8.2",
     [switch]$SyncLocalBlender,
     [string]$BlenderExtDir = ""
 )
@@ -31,7 +31,7 @@ $distDir = Join-Path $qaDir "dist"
 $stageDir = Join-Path $distDir "_stage_build"
 
 if (-not $SkipBuildExe) {
-    Write-Host "[1/4] Building ClothQaRunner.exe (pure C# spline decoder + native anim extractor)..."
+    Write-Host "[1/4] Building ClothQaRunner.exe (pure C# spline decoder + native anim extractor, zero DSAnimStudio)..."
     $buildScript = Join-Path $qaDir "runner_proj\build_runner.ps1"
     if (-not [string]::IsNullOrWhiteSpace($SmithboxDir)) {
         & $buildScript -SmithboxDir $SmithboxDir
@@ -112,7 +112,7 @@ foreach ($f in $stagedFiles) {
     }
     if ($f.Extension -in @(".py", ".toml", ".json", ".ps1", ".md")) {
         $txt = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
-        $privacyRegex = '(?i)([a-z]:\\users\\|Desktop[\\/]AI)'
+        $privacyRegex = '(?i)([a-z]:\\users\\|Desktop[\\/]AI|人物替换Mod|角色工程|DSAnimStudio|SoulsAssetPipeline|防火女|深渊监视者|亚尔特留斯|firekeeper|abyss\s*watcher|artorias|A3_base|H4_sweet|m26_hugB|opt_proxy|v28_v\d+|exp_v28|smooth_leg|recluse_preview|build_v27|build_v19|bd_m_5060|bd_m_5020|\bc1400\b|\bc3040\b|\bc7720\b|\bFK_[a-z0-9_]+|\bBD_cape\b)'
         $m = [Regex]::Match($txt, $privacyRegex)
         if ($m.Success) {
             throw "AUDIT FAILED: Personal local path, legacy dependency, or private project identifier ('$($m.Value)') found in $rel"
@@ -163,8 +163,9 @@ if ($SyncLocalBlender) {
     if (-not [string]::IsNullOrWhiteSpace($BlenderExtDir)) {
         $targets.Add($BlenderExtDir)
     } else {
-        $blRoot = Join-Path $env:APPDATA "Blender Foundation\Blender"
-        if (Test-Path -LiteralPath $blRoot) {
+        $appData = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) { $env:APPDATA } else { [Environment]::GetFolderPath('ApplicationData') }
+        $blRoot = if (-not [string]::IsNullOrWhiteSpace($appData)) { Join-Path $appData "Blender Foundation\Blender" } else { "" }
+        if (-not [string]::IsNullOrWhiteSpace($blRoot) -and (Test-Path -LiteralPath $blRoot)) {
             foreach ($vd in (Get-ChildItem -LiteralPath $blRoot -Directory | Sort-Object Name -Descending)) {
                 $cand = Join-Path $vd.FullName "extensions\user_default\nightreign_cloth_qa"
                 if (Test-Path -LiteralPath $cand) {

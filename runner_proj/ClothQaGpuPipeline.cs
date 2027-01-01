@@ -442,17 +442,19 @@ public static class ClothQaGpuPipeline {
 
         var allCloths = new List<(hclClothData cd, int meshIdx)>();
         var clothMeshSet = new HashSet<int>();
+        var secondaryClothMeshes = new List<int>();
         for (int ci = 1; ci < cc.m_clothDatas.Count; ci++) {
             var cd = cc.m_clothDatas[ci];
-            if (cd.m_bufferDefinitions.Count < 3) continue;
-            string b2Name = cd.m_bufferDefinitions[2].m_name;
-            int mi = -1;
-            for (int m = 0; m < flv.Meshes.Count; m++) {
-                if (flv.Meshes[m].Vertices.Count == cd.m_bufferDefinitions[2].m_numVertices &&
-                    flv.Nodes[flv.Meshes[m].NodeIndex].Name.Equals(b2Name, StringComparison.OrdinalIgnoreCase)) { mi = m; break; }
+            var (mi, allDisps) = ClothQaRunner.MatchClothDisplayMeshes(cd, flv);
+            if (mi < 0) continue;
+            allCloths.Add((cd, mi));
+            foreach (int dmi in allDisps) {
+                clothMeshSet.Add(dmi);
+                if (dmi != mi) secondaryClothMeshes.Add(dmi);
             }
-            if (mi >= 0) { allCloths.Add((cd, mi)); clothMeshSet.Add(mi); }
         }
+        if (secondaryClothMeshes.Count > 0)
+            Console.Error.WriteLine($"[GPU-Pipeline] Excluded {secondaryClothMeshes.Count} secondary cloth display mesh(es) from static body: [{string.Join(",", secondaryClothMeshes)}]");
         if (allCloths.Count == 0) throw new Exception($"No MeshSim cloth domains found in {opt.PartsBndPath}");
 
         int targetIdx = string.IsNullOrWhiteSpace(opt.TargetClothName)

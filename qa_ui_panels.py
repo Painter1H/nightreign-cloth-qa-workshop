@@ -306,6 +306,7 @@ class QA_PT_multi_compare(bpy.types.Panel):
         row_opt = layout.row(align=True)
         row_opt.prop(scene, "qa_multi_offset", text="间距(m)", slider=True)
         row_opt.prop(scene, "qa_multi_show_badges", text="头顶标", toggle=True)
+        row_opt.prop(scene, "qa_multi_sync_overlays", text="同步透视", toggle=True)
 
         mc = state.get("multi_compare") if state else None
         row_go = layout.row(align=True)

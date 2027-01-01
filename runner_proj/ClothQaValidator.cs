@@ -214,15 +214,8 @@ public static class ClothQaValidator {
             clothContainer = croot.m_namedVariants.Select(v => v.m_variant).OfType<hclClothContainer>().First();
             for (int ci = 1; ci < clothContainer.m_clothDatas.Count; ci++) {
                 var cd = clothContainer.m_clothDatas[ci];
-                if (cd.m_bufferDefinitions.Count < 3) continue;
-                string b2Name = cd.m_bufferDefinitions[2].m_name;
-                for (int m = 0; m < flv.Meshes.Count; m++) {
-                    if (flv.Meshes[m].Vertices.Count == cd.m_bufferDefinitions[2].m_numVertices &&
-                        flv.Nodes[flv.Meshes[m].NodeIndex].Name.Equals(b2Name, StringComparison.OrdinalIgnoreCase)) {
-                        matchedClothDefs.Add((cd, m));
-                        break;
-                    }
-                }
+                var (mi, _) = ClothQaRunner.MatchClothDisplayMeshes(cd, flv);
+                if (mi >= 0) matchedClothDefs.Add((cd, mi));
             }
         }
 

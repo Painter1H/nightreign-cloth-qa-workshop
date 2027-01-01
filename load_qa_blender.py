@@ -629,6 +629,7 @@ _SCENE_ALL_PROP_KEYS: tuple[str, ...] = (
     "qa_ab_show_badges",
     "qa_multi_offset",
     "qa_multi_show_badges",
+    "qa_multi_sync_overlays",
     "qa_gamecam_dist",
     "qa_gamecam_pitch",
     "qa_gamecam_yaw",
@@ -2038,6 +2039,7 @@ def _attach_ab_from_dir(
 
     if state.get("multi_compare"):
         _multi_cmp_mod.clear_multi_compare(None, scene, state)
+        _GPU_BATCH_CACHE.pop(scene.name, None)
     col_ab = _clear_ab_collection(scene, recreate=True)
 
     mats = state["mats"]
@@ -3606,6 +3608,11 @@ def _rebuild_gpu_hit_batches(scene, state: dict, fr: int) -> dict:
     sync_b_ov = bool(getattr(scene, "qa_ab_sync_overlays", True))
     offset_x = float(getattr(scene, "qa_ab_offset", 1.15)) if (ab and ab_mode == "SIDE_BY_SIDE") else 0.0
     show_b_hits = bool(ab and ab.get("hits") and ab_mode == "SIDE_BY_SIDE" and sync_b_ov)
+    mc = state.get("multi_compare")
+    sync_mc_ov = bool(getattr(scene, "qa_multi_sync_overlays", True))
+    mc_step_x = float(getattr(scene, "qa_multi_offset", 1.25)) if mc else 0.0
+    mc_hit_slots = [s for s in (mc.get("slots") or []) if s.get("hits")] if (isinstance(mc, dict) and sync_mc_ov) else []
+    show_mc_hits = bool(mc_hit_slots)
     sig = (
         int(state.get("session_id", 0)),
         rev_id,
@@ -3616,6 +3623,10 @@ def _rebuild_gpu_hit_batches(scene, state: dict, fr: int) -> dict:
         show_cloth,
         show_b_hits,
         round(offset_x, 4),
+        show_mc_hits,
+        len(mc_hit_slots),
+        round(mc_step_x, 4),
+        tuple((int(s.get("slot_idx", 0)), str(s.get("qa_dir", ""))) for s in mc_hit_slots),
     )
 
     cached = _GPU_BATCH_CACHE.get(scene.name)
@@ -3708,6 +3719,14 @@ def _rebuild_gpu_hit_batches(scene, state: dict, fr: int) -> dict:
         fr_b = max(0, min(nFb - 1, fr))
         ab_mesh_by_idx = {int(m["meshIndex"]): m for m in ab.get("meshes", []) if "meshIndex" in m}
         b_body_faces, b_cloth_faces = _collect_hits_into_chunks(ab["hits"], ab_mesh_by_idx, fr_b, offset_x, record_pairs=False)
+
+    if show_hits and show_mc_hits:
+        for slot in mc_hit_slots:
+            nFs = max(1, int(slot.get("totalFrames", 1)))
+            fr_s = max(0, min(nFs - 1, fr))
+            x_shift = mc_step_x * int(slot.get("slot_idx", 1))
+            s_mesh_by_idx = {int(m["meshIndex"]): m for m in slot.get("meshes", []) if "meshIndex" in m}
+            _collect_hits_into_chunks(slot["hits"], s_mesh_by_idx, fr_s, x_shift, record_pairs=False)
 
     shader = None
     batch_body = None
@@ -7353,6 +7372,8 @@ class VIEW3D_OT_ClothQaClearMultiCompare(bpy.types.Operator):
         state = _QA_CACHE.get(scene.name)
         host = _DictHostProxy(globals()) if __name__ == "__main__" else (sys.modules.get(__name__) or _DictHostProxy(globals()))
         _multi_cmp_mod.clear_multi_compare(host, scene, state)
+        if state is not None:
+            _refresh_qa_scene(scene, force=True)
         _tag_view3d_redraw()
         self.report({"INFO"}, "已清空多方案并排模型")
         return {"FINISHED"}
@@ -7607,6 +7628,11 @@ def register_qa_ui(force: bool = False):
         "qa_multi_show_badges": BoolProperty(
             name="多方案头顶编号",
             description="在多方案并排模式下，于每套模型头顶绘制始终面向相机的彩色编号与短名称标签（全局唯一句柄无重影）",
+            default=True, update=_on_ui_prop_change,
+        ),
+        "qa_multi_sync_overlays": BoolProperty(
+            name="多方案同步透视层",
+            description="开启后，2~4 套并排模型会按轻重分级同步穿模红/橙高亮、着色热力图，并在开启碰撞体/限位针开关时惰性创建并刷新各槽位自己的 3D 透视层",
             default=True, update=_on_ui_prop_change,
         ),
         "qa_gamecam_dist": FloatProperty(

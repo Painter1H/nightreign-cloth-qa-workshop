@@ -1311,7 +1311,23 @@ public static class ClothQaRunner {
         public ClothSimRuntime(hclClothData cd, int flverMeshIdx, FLVER2.Mesh dispMesh) {
             Cd = cd; Name = cd.m_name; FlverMeshIdx = flverMeshIdx;
             Sim = cd.m_simClothDatas[0];
-            DispBufName = cd.m_bufferDefinitions[2].m_name;
+            string resolvedDispName = "";
+            if (cd.m_bufferDefinitions != null) {
+                if (cd.m_bufferDefinitions.Count > 2 && cd.m_bufferDefinitions[2] != null &&
+                    cd.m_bufferDefinitions[2].m_numVertices == dispMesh.Vertices.Count)
+                    resolvedDispName = cd.m_bufferDefinitions[2].m_name ?? "";
+                if (string.IsNullOrEmpty(resolvedDispName)) {
+                    foreach (var bd in cd.m_bufferDefinitions) {
+                        if (bd != null && bd.m_type == 4 && bd.m_numVertices == dispMesh.Vertices.Count && !string.IsNullOrEmpty(bd.m_name)) {
+                            resolvedDispName = bd.m_name;
+                            break;
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(resolvedDispName) && cd.m_bufferDefinitions.Count > 2)
+                    resolvedDispName = cd.m_bufferDefinitions[2]?.m_name ?? "";
+            }
+            DispBufName = resolvedDispName;
             NumP = Sim.m_particleDatas.Count;
             NumDispV = dispMesh.Vertices.Count;
             _simTris = Sim.m_triangleIndices;
@@ -1386,12 +1402,18 @@ public static class ClothQaRunner {
                 }
             }
 
-            // Parse OP[5] (Skin Update Vertex - first PNTOperator with partialWrite=true)
-            var op5 = cd.m_operators.OfType<hclObjectSpaceSkinPNTOperator>().First(o => o.m_objectSpaceDeformer.m_partialWrite);
-            _op5Sub = op5.m_transformSubset.Select(u => (int)u).ToList();
-            _op5Inv = op5.m_boneFromSkinMeshTransforms;
-            _op5SkinM = new Matrix4x4[_op5Sub.Count];
-            DecodeObjectSpaceSkin(op5.m_objectSpaceDeformer, null, op5.m_localPNTs, _op5Verts);
+            // Parse OP[5] (Skin Update Vertex - optional PNTOperator with partialWrite=true)
+            var op5 = cd.m_operators.OfType<hclObjectSpaceSkinPNTOperator>().FirstOrDefault(o => o.m_objectSpaceDeformer != null && o.m_objectSpaceDeformer.m_partialWrite);
+            if (op5 != null) {
+                _op5Sub = op5.m_transformSubset.Select(u => (int)u).ToList();
+                _op5Inv = op5.m_boneFromSkinMeshTransforms;
+                _op5SkinM = new Matrix4x4[_op5Sub.Count];
+                DecodeObjectSpaceSkin(op5.m_objectSpaceDeformer, null, op5.m_localPNTs, _op5Verts);
+            } else {
+                _op5Sub = new List<int>();
+                _op5Inv = new List<Matrix4x4>();
+                _op5SkinM = Array.Empty<Matrix4x4>();
+            }
 
             // Constraints & full simulate operator config (default state 0)
             foreach (var cs in Sim.m_staticConstraintSets) {
@@ -2703,6 +2725,55 @@ public static class ClothQaRunner {
         fs.Write(data, 0, data.Length);
     }
 
+    /// <summary>
+    /// Single-source-of-truth matcher for all FLVER meshes bound to a ClothData's user display buffers (m_type == 4).
+    /// Primary mesh prioritizes buffer[2] (legacy single-display contract), falling back to the first matched type-4 buffer.
+    /// All matched display meshes (primary + secondary fur/chainmail/etc.) are returned so secondary display meshes
+    /// sharing the same SimCloth are NEVER misclassified into static body skinMeshes. [Gemini-Web]
+    /// </summary>
+    public static (int primaryMeshIdx, List<int> allDisplayMeshIndices) MatchClothDisplayMeshes(hclClothData cd, FLVER2 flv) {
+        var all = new List<int>();
+        var seen = new HashSet<int>();
+        int primary = -1;
+        if (cd == null || flv == null || cd.m_bufferDefinitions == null || cd.m_bufferDefinitions.Count < 3)
+            return (-1, all);
+
+        int FindMeshForBuffer(hclBufferDefinition bd) {
+            if (bd == null || string.IsNullOrEmpty(bd.m_name)) return -1;
+            int fallback = -1;
+            for (int m = 0; m < flv.Meshes.Count; m++) {
+                var fm = flv.Meshes[m];
+                if (fm.Vertices.Count == bd.m_numVertices &&
+                    fm.NodeIndex >= 0 && fm.NodeIndex < flv.Nodes.Count &&
+                    flv.Nodes[fm.NodeIndex].Name.Equals(bd.m_name, StringComparison.OrdinalIgnoreCase)) {
+                    if (fm.FaceSets != null && fm.FaceSets.Count > 0 && fm.FaceSets[0].Indices != null && fm.FaceSets[0].Indices.Count > 0)
+                        return m;
+                    if (fallback < 0) fallback = m;
+                }
+            }
+            return fallback;
+        }
+
+        // 1. Legacy primary contract: buffer[2]
+        int mi2 = FindMeshForBuffer(cd.m_bufferDefinitions[2]);
+        if (mi2 >= 0) {
+            primary = mi2;
+            if (seen.Add(mi2)) all.Add(mi2);
+        }
+
+        // 2. Collect ALL m_type == 4 user display buffers in this ClothData
+        for (int bi = 0; bi < cd.m_bufferDefinitions.Count; bi++) {
+            var bd = cd.m_bufferDefinitions[bi];
+            if (bd == null || bd.m_type != 4) continue;
+            int mi = FindMeshForBuffer(bd);
+            if (mi >= 0) {
+                if (primary < 0) primary = mi;
+                if (seen.Add(mi)) all.Add(mi);
+            }
+        }
+        return (primary, all);
+    }
+
     struct SkinVertCompact {
         public Vector3 Pos;
         public int N0, N1, N2, N3;
@@ -2746,25 +2817,21 @@ public static class ClothQaRunner {
             }
         }
 
-        // 2. Match MeshSim ClothDatas (CD[1..]) to FLVER meshes by NodeName == b[2].m_name
+        // 2. Match MeshSim ClothDatas (CD[1..]) to FLVER meshes (primary + all m_type == 4 secondary display buffers)
         var cloths = new List<ClothSimRuntime>();
         var clothMeshSet = new HashSet<int>();
+        var secondaryClothMeshes = new List<int>();
         var allClothNames = new List<string>();
         bool hasFilter = opt.ClothFilter != null && opt.ClothFilter.Count > 0;
         for (int ci = 1; ci < cc.m_clothDatas.Count; ci++) {
             var cd = cc.m_clothDatas[ci];
-            if (cd.m_bufferDefinitions.Count < 3) continue;
-            string b2Name = cd.m_bufferDefinitions[2].m_name;
-            int mi = -1;
-            for (int m = 0; m < flv.Meshes.Count; m++) {
-                if (flv.Meshes[m].Vertices.Count == cd.m_bufferDefinitions[2].m_numVertices &&
-                    flv.Nodes[flv.Meshes[m].NodeIndex].Name.Equals(b2Name, StringComparison.OrdinalIgnoreCase)) {
-                    mi = m; break;
-                }
-            }
+            var (mi, allDisps) = MatchClothDisplayMeshes(cd, flv);
             if (mi < 0) continue;
             allClothNames.Add(cd.m_name);
-            clothMeshSet.Add(mi);
+            foreach (int dmi in allDisps) {
+                clothMeshSet.Add(dmi);
+                if (dmi != mi) secondaryClothMeshes.Add(dmi);
+            }
             if (hasFilter && !opt.ClothFilter.Contains(cd.m_name)) continue;
             var rt = new ClothSimRuntime(cd, mi, flv.Meshes[mi]);
             rt.SetRefSkeleton(dstRefW);
@@ -2773,7 +2840,10 @@ public static class ClothQaRunner {
         }
         if (hasFilter && cloths.Count == 0)
             throw new Exception($"No matching cloth domains found for filter [{string.Join(",", opt.ClothFilter)}]. Available: [{string.Join(",", allClothNames)}]");
-        Console.WriteLine($"Loaded {cloths.Count}/{allClothNames.Count} MeshSim cloth domains from {Path.GetFileName(opt.PartsBndPath)} (skipStatic={opt.SkipStatic}, threads={maxThreads})");
+        string secNote = secondaryClothMeshes.Count > 0
+            ? $", excluded {secondaryClothMeshes.Count} secondary display mesh(es) [{string.Join(",", secondaryClothMeshes)}] from static body"
+            : "";
+        Console.WriteLine($"Loaded {cloths.Count}/{allClothNames.Count} MeshSim cloth domains from {Path.GetFileName(opt.PartsBndPath)} (skipStatic={opt.SkipStatic}, threads={maxThreads}{secNote})");
 
         // 3. Collect static/skinned FLVER meshes unless SkipStatic is enabled
         var skinMeshes = new List<int>();

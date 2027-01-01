@@ -514,6 +514,16 @@ def run_calibrate_profile(
         "",
         "## 5. 下一步建议（AI / 人工微调入口）",
         "",
+    ])
+    cal_deadlock = diagnose_calibration_deadlock(sc_auth, sc_stiff, sc_loose, structure_audit=auth_meta.get("structureAudit"))
+    if cal_deadlock.get("alert") == "STOP_PURE_SIM_DEADLOCK":
+        lines.extend([
+            "> **🛑 物理可解性预警 (`STOP_PURE_SIM_DEADLOCK`)**：" + str(cal_deadlock.get("summary_cn", "")),
+        ])
+        for step_s in cal_deadlock.get("next_steps_cn") or []:
+            lines.append(f"> - {step_s}")
+        lines.append("")
+    lines.extend([
         f"1. 如果你对默认校准满意，可直接开炼：`--profile \"{prof_json_path}\"`。",
         "2. 如果你有明确审美偏好（如想压死露脚、放宽或收紧气球上限、限制某组碰撞体范围），直接把本报告和你的偏好发给 AI 微调上述 JSON 后再开炼。",
         "",
@@ -532,6 +542,193 @@ def run_calibrate_profile(
         "loose_score": sc_loose,
         "blame_groups": blame_groups,
         "static_measure": sm,
+        "feasibility_alert": cal_deadlock.get("alert", "NONE"),
+        "deadlock_report": cal_deadlock,
+    }
+
+
+# =============================================================================
+# 2.5 Pareto Deadlock & Feasibility Stop-Loss Detector (v3.8.2) [Gemini-Web]
+# =============================================================================
+
+_STIFF_CONFLICT_KWS = (
+    "铁板", "摆幅", "气球", "鼓包", "吹爆", "爆吹",
+    "撕裂", "折痕", "揉团", "揉成一团", "内塌", "限位死锁", "限位锁死",
+)
+_LOOSE_CONFLICT_KWS = (
+    "穿身", "穿模", "自穿", "肢体", "外露", "露肢", "露脚",
+    "回退", "抖动", "狂抖", "微抖", "抽搐", "发散", "瞬跳",
+    "反卷", "翻卷", "越线", "卡中线", "爆炸", "NaN",
+)
+
+
+def _extract_structural_suspects(structure_audit: Optional[Dict[str, Any]]) -> List[str]:
+    if not isinstance(structure_audit, dict):
+        return []
+    suspects: List[str] = []
+    if str(structure_audit.get("LegMaxNSeverity", "PASS")) != "PASS":
+        suspects.append(
+            f"遮腿布料有限 maxN 红线({structure_audit.get('LegTightMaxNCount', 0)} 粒 <35mm, 建议改 maxN=+∞)"
+        )
+    if int(structure_audit.get("SuspectPinCount", 0) or 0) > 0:
+        suspects.append(f"疑似误钉 OP[5] 暗桩 {structure_audit.get('SuspectPinCount')} 点")
+    if int(structure_audit.get("ColliderGapCritCount", 0) or 0) > 0:
+        suspects.append(f"关节碰撞体严重断层 {structure_audit.get('ColliderGapCritCount')} 处")
+    if int(structure_audit.get("ColliderCliffCritCount", 0) or 0) > 0:
+        suspects.append(f"关节碰撞体半径严重断崖 {structure_audit.get('ColliderCliffCritCount')} 处")
+    hb = structure_audit.get("HemCoverageBudget") or {}
+    if isinstance(hb, dict) and str(hb.get("Severity", "PASS")) == "CRITICAL":
+        suspects.append(f"闭环底摆周长严重不足(覆盖率 {float(hb.get('CoverageRatio', 0.0))*100:.0f}%)")
+    return suspects
+
+
+def _classify_conflict_tags(fail_list: Sequence[str]) -> List[str]:
+    joined = " ".join(str(x) for x in fail_list)
+    tags: List[str] = []
+    has_clip = any(k in joined for k in ("穿身", "穿模", "自穿", "肢体", "外露", "露肢", "露脚", "回退"))
+    has_balloon = any(k in joined for k in ("气球", "鼓包", "吹爆", "爆吹"))
+    has_iron = any(k in joined for k in ("铁板", "摆幅", "限位死锁", "限位锁死"))
+    has_tear = any(k in joined for k in ("撕裂", "折痕", "揉团", "揉成一团", "内塌"))
+    has_instab = any(k in joined for k in ("抖动", "狂抖", "微抖", "抽搐", "发散", "瞬跳", "反卷", "翻卷", "越线", "卡中线", "爆炸", "NaN"))
+    if has_clip and has_balloon:
+        tags.append("clip_vs_balloon")
+    if has_clip and has_iron:
+        tags.append("clip_vs_iron_plate")
+    if has_clip and has_tear:
+        tags.append("clip_vs_tear_or_crease")
+    if has_clip and has_instab:
+        tags.append("clip_vs_instability")
+    if not tags and fail_list:
+        tags.append("hard_gate_locked")
+    return tags
+
+
+def diagnose_calibration_deadlock(
+    sc_auth: Dict[str, Any],
+    sc_stiff: Dict[str, Any],
+    sc_loose: Dict[str, Any],
+    structure_audit: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Detect Pareto empty-front deadlock directly from the 3 calibration probes (authored / stiff / loose)."""
+    a_disq = bool((sc_auth or {}).get("disqualified"))
+    s_disq = bool((sc_stiff or {}).get("disqualified"))
+    l_disq = bool((sc_loose or {}).get("disqualified"))
+    a_fails = list((sc_auth or {}).get("gate_failures") or [])
+    s_fails = list((sc_stiff or {}).get("gate_failures") or [])
+    l_fails = list((sc_loose or {}).get("gate_failures") or [])
+
+    signals: List[str] = []
+    if a_disq and s_disq and l_disq:
+        signals.append("CALIB_ALL_PROBES_DISQUALIFIED")
+    s_hit_stiff = s_disq and any(any(k in str(f) for k in _STIFF_CONFLICT_KWS) for f in s_fails)
+    l_hit_loose = l_disq and any(any(k in str(f) for k in _LOOSE_CONFLICT_KWS) for f in l_fails)
+    if s_hit_stiff and l_hit_loose:
+        signals.append("CALIB_STIFF_VS_LOOSE_MUTUAL_EXCLUSION")
+
+    suspects = _extract_structural_suspects(structure_audit)
+    all_fails = a_fails + s_fails + l_fails
+    conflicts = _classify_conflict_tags(all_fails)
+    triggered = len(signals) > 0
+    if not triggered:
+        return {
+            "alert": "NONE",
+            "signals": [],
+            "deadlock_conflicts": [],
+            "structural_suspects": suspects,
+            "recommend_cancel_auto_writeback": False,
+            "summary_cn": "三探针存在可行解空间，可正常进入自动炼丹。",
+            "next_steps_cn": [],
+        }
+
+    next_steps = [
+        "先排查结构硬伤（有限 maxN 死锁、碰撞体断层/断崖、OP[5] 暗桩或底摆周长不足），不要盲目加试次硬顶。",
+        "若结构体检已干净仍触发互斥死锁，请暂停纯物理调参：评估先手动修型静息轮廓（并重算 BoundingBox），或改用「上段/紧身区骨骼蒙皮（伪物理）+ 自由下摆 MeshSim 真物理」混合方案。",
+    ]
+    return {
+        "alert": "STOP_PURE_SIM_DEADLOCK",
+        "signals": signals,
+        "deadlock_conflicts": conflicts,
+        "structural_suspects": suspects,
+        "top_gate_failures": list(dict.fromkeys(str(f) for f in all_fails))[:6],
+        "recommend_cancel_auto_writeback": True,
+        "summary_cn": (
+            f"校准三探针触发纯物理死锁（信号：{', '.join(signals)}；冲突：{', '.join(conflicts) or '硬红线锁死'}）"
+            + (f"；疑似结构根因：{'；'.join(suspects)}" if suspects else "")
+        ),
+        "next_steps_cn": next_steps,
+    }
+
+
+def diagnose_optimization_deadlock(
+    authored_final: Dict[str, Any],
+    finalists_ranked: Sequence[Dict[str, Any]],
+    structure_audit: Optional[Dict[str, Any]] = None,
+    low_score_threshold: float = 60.0,
+    min_gain_threshold: float = 2.0,
+) -> Dict[str, Any]:
+    """Detect pure-physics optimization deadlock from full-exam finals results (zero guesswork heuristics)."""
+    a_sc = (authored_final or {}).get("full_score") or {}
+    a_tot = float(a_sc.get("total_score", 0.0))
+    fin_list = list(finalists_ranked or [])
+    valid_fins = [r for r in fin_list if not bool(((r.get("full_score") or {}).get("disqualified")))]
+    best_valid = max((float((r.get("full_score") or {}).get("total_score", 0.0)) for r in valid_fins), default=-1.0)
+    best_any = max((float((r.get("full_score") or {}).get("total_score", 0.0)) for r in fin_list), default=a_tot)
+
+    signals: List[str] = []
+    if fin_list and len(valid_fins) == 0:
+        signals.append("ALL_FINALISTS_DISQUALIFIED")
+    elif valid_fins and best_valid < float(low_score_threshold) and (best_valid - a_tot) < float(min_gain_threshold):
+        signals.append("LOW_SCORE_ZERO_GAIN_CEILING")
+
+    fail_counts: Dict[str, int] = {}
+    for rec in [authored_final] + fin_list:
+        sc = (rec or {}).get("full_score") or {}
+        for gf in (sc.get("gate_failures") or []):
+            s = str(gf).strip()
+            if s:
+                fail_counts[s] = fail_counts.get(s, 0) + 1
+    top_fails = [k for k, _ in sorted(fail_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]]
+    conflicts = _classify_conflict_tags(top_fails)
+    suspects = _extract_structural_suspects(structure_audit)
+
+    if not signals:
+        return {
+            "alert": "NONE",
+            "signals": [],
+            "deadlock_conflicts": [],
+            "structural_suspects": suspects,
+            "top_gate_failures": top_fails,
+            "authored_score": round(a_tot, 2),
+            "best_valid_score": round(best_valid, 2) if valid_fins else None,
+            "valid_finalists": len(valid_fins),
+            "total_finalists": len(fin_list),
+            "recommend_cancel_auto_writeback": False,
+            "summary_cn": "复试存在有效可行解，可正常对比帕累托 Top 3 决定是否写回。",
+            "next_steps_cn": [],
+        }
+
+    next_steps = [
+        "【禁止自动写回 #2】当前参数空间已撞墙，请先停止追加试次或盲目放宽碰撞体护栏。",
+        "优先检查结构硬伤：" + ("；".join(suspects) if suspects else "核查是否存在有限 maxN 与腿胶囊冲突、碰撞体断层、OP[5] 误钉暗桩或底摆周长不足。"),
+        "若结构已干净但纯物理仍无解，请向用户汇报切换方案：① 静息态轮廓手动修型 + 重算 BoundingBox；② 紧身/贴甲区改骨骼蒙皮（伪物理）+ 自由下摆保留真物理。",
+    ]
+    summary_cn = (
+        f"纯物理炼丹触发死锁止损（信号：{', '.join(signals)}；合法复试 {len(valid_fins)}/{len(fin_list)}，"
+        f"原档 {a_tot:.2f} → 最优 {best_any:.2f}；主要冲突：{', '.join(conflicts) or '红线全灭'}）"
+    )
+    return {
+        "alert": "STOP_PURE_SIM_DEADLOCK",
+        "signals": signals,
+        "deadlock_conflicts": conflicts,
+        "structural_suspects": suspects,
+        "top_gate_failures": top_fails,
+        "authored_score": round(a_tot, 2),
+        "best_valid_score": round(best_valid, 2) if valid_fins else None,
+        "valid_finalists": len(valid_fins),
+        "total_finalists": len(fin_list),
+        "recommend_cancel_auto_writeback": True,
+        "summary_cn": summary_cn,
+        "next_steps_cn": next_steps,
     }
 
 
@@ -1222,6 +1419,7 @@ def render_chain_summary_markdown(summary: Dict[str, Any]) -> str:
     st_cn = {
         "completed": "全部棒次完成",
         "stopped_on_regression": "触发防回退门禁 · 已安全停机保留上一棒干净副本",
+        "stopped_on_deadlock": "触发纯物理死锁止损 · 已禁止自动写回并保留上一棒干净副本",
         "failed": "运行中断",
     }.get(summary.get("status", ""), str(summary.get("status", "")))
 
@@ -1272,6 +1470,7 @@ def render_chain_summary_markdown(summary: Dict[str, Any]) -> str:
             "locked_fallback_c1": "⚠️ 切#1锁定",
             "locked_with_regress_warn": "⚠️ 告警保留",
             "stopped_on_regression": "🛑 回退停机",
+            "stopped_on_deadlock": "🛑 死锁止损",
         }.get(st["status"], st["status"])
         wb = st.get("accepted_writeback") or {}
         parity_s = f"`{wb.get('max_sim_err_mm', 0):.4f}/{wb.get('max_disp_err_mm', 0):.4f}mm`" if wb else "-"
@@ -1310,10 +1509,11 @@ def render_chain_summary_markdown(summary: Dict[str, Any]) -> str:
         lines.append("")
 
     if summary.get("stop_reason"):
+        stop_label = "纯物理死锁止损原因" if summary.get("status") == "stopped_on_deadlock" else "防回退停机原因"
         lines.extend([
             "## 4. 停机保护说明",
             "",
-            f"> **防回退停机原因**：{summary['stop_reason']}",
+            f"> **{stop_label}**：{summary['stop_reason']}",
             "> 最终 ME3 目录已保留停机前上一棒通过全部复查的干净副本，请优先核查对应棒次的 `review_summary.md`。",
             "",
         ])
@@ -1416,6 +1616,39 @@ def run_chain_domains(
             )
             step_profile_arg = str(cal_info["profile_path"])
             step_profile = scorer.load_profile(step_profile_arg, user_dir=user_pdir)
+            if cal_info.get("feasibility_alert") == "STOP_PURE_SIM_DEADLOCK":
+                dl_cal = cal_info.get("deadlock_report") or {}
+                step_status = "stopped_on_deadlock"
+                overall_status = "stopped_on_deadlock"
+                stop_reason = (
+                    f"第 {step_idx} 棒 `{cloth_name}` 棒前校准触发纯物理死锁止损（{dl_cal.get('summary_cn', '')}），"
+                    f"已跳过炼丹与自动写回并保留前 {step_idx - 1} 棒干净副本。"
+                )
+                print(f"  [DEADLOCK STOP] {stop_reason}")
+                step_records.append({
+                    "step_index": step_idx,
+                    "cloth": cloth_name,
+                    "layer_tier": dom["layer_tier"],
+                    "status": step_status,
+                    "step_dir": str(step_dir),
+                    "candidates_json": None,
+                    "calibration_profile": cal_info["profile_path"],
+                    "feasibility_alert": "STOP_PURE_SIM_DEADLOCK",
+                    "deadlock_report": dl_cal,
+                    "before_score": round(float((cal_info.get("authored_score") or {}).get("total_score", 0.0)), 2),
+                    "locked_score": None,
+                    "locked_grade": None,
+                    "locked_gpu_mean": None,
+                    "locked_gpu_peak": None,
+                    "locked_self_hit_frames": 0,
+                    "locked_self_hit_area_cm2": 0.0,
+                    "accepted_champion_rank": None,
+                    "accepted_cand_id": None,
+                    "accepted_writeback": None,
+                    "attempts": [],
+                    "elapsed_s": round(time.perf_counter() - t_step, 2),
+                })
+                break
 
         # Build isolated args for this single-domain optimization step
         step_args = copy.copy(args)
@@ -1436,6 +1669,40 @@ def run_chain_domains(
         anchor_tel = auth_base.get("full_telemetry") or {}
         anchor_gpu = auth_base.get("gpu_visibility")
         anchor_sm = _enrich_static_measure((opt_payload.get("meta") or {}).get("authored_meta"))
+
+        if opt_payload.get("feasibility_alert") == "STOP_PURE_SIM_DEADLOCK":
+            dl_opt = opt_payload.get("deadlock_report") or {}
+            step_status = "stopped_on_deadlock"
+            overall_status = "stopped_on_deadlock"
+            stop_reason = (
+                f"第 {step_idx} 棒 `{cloth_name}` 炼丹复试触发纯物理死锁止损（{dl_opt.get('summary_cn', '')}），"
+                f"已禁止自动写回 #{primary_rank} 并保留前 {step_idx - 1} 棒干净副本。"
+            )
+            print(f"  [DEADLOCK STOP] {stop_reason}")
+            step_records.append({
+                "step_index": step_idx,
+                "cloth": cloth_name,
+                "layer_tier": dom["layer_tier"],
+                "status": step_status,
+                "step_dir": str(step_dir),
+                "candidates_json": str(cand_json_path),
+                "calibration_profile": cal_info["profile_path"] if cal_info else None,
+                "feasibility_alert": "STOP_PURE_SIM_DEADLOCK",
+                "deadlock_report": dl_opt,
+                "before_score": round(before_score, 2),
+                "locked_score": None,
+                "locked_grade": None,
+                "locked_gpu_mean": None,
+                "locked_gpu_peak": None,
+                "locked_self_hit_frames": 0,
+                "locked_self_hit_area_cm2": 0.0,
+                "accepted_champion_rank": None,
+                "accepted_cand_id": None,
+                "accepted_writeback": None,
+                "attempts": [],
+                "elapsed_s": round(time.perf_counter() - t_step, 2),
+            })
+            break
 
         # Determine champion ranks to try (primary, then #1 safe fallback if distinct)
         champ_by_rank = {int(c.get("champion_rank", 0)): c for c in champions}

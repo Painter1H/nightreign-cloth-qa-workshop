@@ -1,4 +1,4 @@
-﻿# Build standalone ClothQaRunner.exe (net10.0) directly via installed .NET SDK Roslyn + AppHost (zero NuGet needed)
+﻿# Build standalone ClothQaRunner.exe (net10.0) directly via installed .NET SDK Roslyn + AppHost (zero NuGet / zero DSAnimStudio needed)
 param(
     [string]$SmithboxDir = ""
 )

@@ -1,4 +1,4 @@
-# AGENTS.md — AI Agent 操作指南（Nightreign Cloth QA Workshop v3.8.1）
+# AGENTS.md — AI Agent 操作指南（Nightreign Cloth QA Workshop v3.8.2）
 
 本仓库是《艾尔登法环：黑夜君临》（Elden Ring Nightreign）Havok 2018 布料物理离线仿真、`<1s` 前置结构体检、OpenCL 1.2 全显存 14 机位穿模雷达、自动炼丹、多域串联接力与安全写回工具链。
 当你受用户委托分析、诊断或优化某个 `.partsbnd.dcx` 皮肤包的布料物理时，请严格按下方标准流程通过 CLI 驱动工具链，**不要手搓二进制解析或直接编辑 `_c.hkx`**。
@@ -31,13 +31,14 @@
 - **完成标准**：`bin\ClothQaRunner.exe --check-opencl` 正常退出且 `<AnimDir>` 内至少存在 `c0000.anibnd.dcx` 与 `c0000_a00_hi.anibnd.dcx`。
 
 ### 步骤 2：`<1s` 前置结构体检与域名摸底
-先执行前置结构体检（覆盖暗桩、稀疏边、切弦边、Check 5 关节碰撞体裂口、**Check-5b 碰撞体半径断崖**、Check 6 底摆覆盖步幅预算与 **LO `_l` 贴图后缀审计**），获取精确的布料域名列表（如 `Skirt`、`Cape`）与结构红警：
+先执行前置结构体检（覆盖暗桩、稀疏边、切弦边、Check 5 关节碰撞体裂口、**Check-5b 碰撞体半径断崖**、Check 6 底摆覆盖步幅预算、**遮腿裙摆有限 `maxN` 死锁红线**、**`FLVER BoundingBox` 溢出/`NaN/Inf` 审计**与 **LO `_l` 贴图后缀审计**），获取精确的布料域名列表（如 `Skirt`、`Cape`）与结构红警（单域多副显示网已由 `MatchClothDisplayMeshes` 全自动识别，无需手工制作代理包）：
 ```powershell
 .\bin\ClothQaRunner.exe --audit-structure --parts "<OrigParts.partsbnd.dcx>" `
   --exam "exam_suites/duchess_exam.json" --anim-dir "<AnimDir>" --smithbox "<SmithboxDir>" `
   --out-json "<AuditOutDir>\structure_audit.json"
 ```
-- 若发现 `CRITICAL` 级结构硬伤（如误钉暗桩、严重碰撞体断崖或底摆周长严重不足），优先反馈给用户先修模型/骨骼，避免靠物理参数硬顶。
+- 若发现 `CRITICAL` 级结构硬伤（如误钉暗桩、严重碰撞体断崖、遮腿裙摆有限 `maxN` 死锁、`FLVER BoundingBox` 异常或底摆周长严重不足），优先反馈给用户先修模型/骨骼，避免靠物理参数硬顶。
+- 若 `--calibrate-profile` 或炼丹结果触发 **`feasibility_alert == "STOP_PURE_SIM_DEADLOCK"`**：严禁继续追加试次、轮次或盲目放宽碰撞体护栏，须暂停自动写回并将冲突指标汇报给用户，评估改走静息修型或真/伪物理混合方案。
 
 ### 步骤 3：可选专属校准与多版本同尺盲比
 - **专属评分卡校准**（约 5 秒，输出静态贴身间隙、底摆步幅与肇事碰撞体排行）：
@@ -109,5 +110,5 @@
 | 了解 v3 评分卡、防稀释折痕、CVaR/连续穿帮与红线 | `cloth_scorer.py`、`score_profiles/*.json` |
 | 查看内置 62 条动作词典与 3 套已签字角色考卷 | `anim_dict.json`、`exam_suites/*.json` |
 | 排查 Blender 插件 UI 面板、视口叠加层与多版本并排对比 | `blender_extension/__init__.py`、`qa_ui_panels.py`、`qa_viewport_overlay.py`、`qa_multi_compare.py`、`load_qa_blender.py`（按函数定位搜索） |
-| 修改后重新打包并做三方 SHA256 校验 | `.\build_blender_extension.ps1 -SmithboxDir "<SmithboxDir>" -Version "3.8.1" [-SyncLocalBlender]` |
+| 修改后重新打包并做三方 SHA256 校验 | `.\build_blender_extension.ps1 -SmithboxDir "<SmithboxDir>" -Version "3.8.2" [-SyncLocalBlender]` |
 | 运行永久回归测试（改动代码前后的交差门禁） | `python tests\run_regression.py --fast`（或 `--all` 含 OpenCL GPU 锁） |

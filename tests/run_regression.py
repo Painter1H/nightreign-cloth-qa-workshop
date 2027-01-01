@@ -40,7 +40,7 @@ import numpy as np
 TOOL_DIR = Path(__file__).resolve().parent.parent
 RUNNER_EXE = TOOL_DIR / "bin" / "ClothQaRunner.exe"
 MANIFEST_PATH = TOOL_DIR / "blender_extension" / "blender_manifest.toml"
-EXPECTED_VERSION = "3.8.1"
+EXPECTED_VERSION = "3.8.2"
 ZIP_PATH = TOOL_DIR / "dist" / f"nightreign_cloth_qa_v{EXPECTED_VERSION}.zip"
 
 if str(TOOL_DIR) not in sys.path:
@@ -538,7 +538,11 @@ def test_fast_package_and_privacy() -> str:
 
     game_exts = {".dcx", ".hkx", ".flver", ".tpf", ".bdt", ".bhd"}
     text_exts = {".py", ".toml", ".json", ".ps1", ".md"}
-    privacy_re = re.compile(r"(?i)([a-z]:\\users\\|Desktop[\\/]AI)")
+    privacy_re = re.compile(
+        r"(?i)([a-z]:\\users\\|Desktop[\\/]AI|人物替换Mod|角色工程|DSAnimStudio|SoulsAssetPipeline|"
+        r"防火女|深渊监视者|亚尔特留斯|firekeeper|abyss\s*watcher|artorias|A3_base|H4_sweet|m26_hugB|opt_proxy|v28_v\d+|exp_v28|"
+        r"smooth_leg|recluse_preview|build_v27|build_v19|bd_m_5060|bd_m_5020|\bc1400\b|\bc3040\b|\bc7720\b|\bFK_[a-z0-9_]+|\bBD_cape\b)"
+    )
 
     core_py = [
         "load_qa_blender.py",
@@ -999,6 +1003,12 @@ def test_fast_overlay_and_multi_compare() -> str:
 
     # 2) Real execution test of attach_multi_compare_dirs() & refresh_multi_slots() with lightweight mock bpy
     class _FakeColMap(dict):
+        def __iter__(self):
+            return iter(self.values())
+
+        def link(self, item):
+            self[item.name] = item
+
         def unlink(self, item):
             self.pop(item.name, None)
 
@@ -1021,6 +1031,9 @@ def test_fast_overlay_and_multi_compare() -> str:
             self.writes = 0
             self.last_data = None
 
+        def __len__(self) -> int:
+            return self.n
+
         def foreach_set(self, prop: str, vals):
             self.writes += 1
             self.last_data = np.array(vals, copy=True)
@@ -1037,6 +1050,12 @@ def test_fast_overlay_and_multi_compare() -> str:
         def update(self):
             self.update_calls += 1
 
+        def clear_geometry(self):
+            self.clear_calls = getattr(self, "clear_calls", 0) + 1
+
+        def from_pydata(self, verts, edges, faces):
+            self.from_pydata_calls = getattr(self, "from_pydata_calls", 0) + 1
+
     class _FakeObj:
         def __init__(self, name: str, mesh: _FakeMesh):
             self.name = name
@@ -1044,16 +1063,27 @@ def test_fast_overlay_and_multi_compare() -> str:
             self.data = mesh
             self.location = _FakeVec(0.0)
             self.hide_viewport = False
+            self.hide_render = False
+            self.display_type = "TEXTURED"
+            self.color = (1.0, 1.0, 1.0, 1.0)
+            self.show_in_front = False
 
     fake_objs = _FakeColMap()
     fake_cols = _FakeColMap()
     fake_meshes = _FakeColMap()
+    fake_meshes.new = lambda nm: fake_meshes.setdefault(nm, _FakeMesh(nm, 0))
+    fake_objs.new = lambda nm, me: fake_objs.setdefault(nm, _FakeObj(nm, me))
     mock_bpy = types.SimpleNamespace(
         data=types.SimpleNamespace(objects=fake_objs, collections=fake_cols, meshes=fake_meshes)
     )
     fast_pos_calls = [0]
+    gpu_rebuild_calls = [0]
+    solid_rgba_resets = [0]
+    fake_gpu_cache: Dict[str, Any] = {}
 
     class _FakeHost:
+        _GPU_BATCH_CACHE = fake_gpu_cache
+
         @staticmethod
         def _clear_ab_collection(scene, recreate=False):
             pass
@@ -1090,6 +1120,34 @@ def test_fast_overlay_and_multi_compare() -> str:
             fast_pos_calls[0] += 1
             me.attributes["position"].data.foreach_set("vector", v_arr.ravel())
             return True
+
+        @staticmethod
+        def _rebuild_gpu_hit_batches(scene, state, fr):
+            gpu_rebuild_calls[0] += 1
+            fake_gpu_cache[scene.name] = {"fr": fr, "has_mc": bool(state.get("multi_compare"))}
+            return {}
+
+        @staticmethod
+        def _set_hide_lazy(obj, hide):
+            obj.hide_viewport = bool(hide)
+
+        @staticmethod
+        def _set_solid_mesh_rgba(obj, rgba):
+            solid_rgba_resets[0] += 1
+
+        @staticmethod
+        def _ensure_color_attr(me, name):
+            if name not in me.attributes:
+                me.attributes[name] = types.SimpleNamespace(data=_FakeAttrData(len(me.vertices)))
+            return me.attributes[name]
+
+        @staticmethod
+        def _project_sim_colors_to_disp(sim_rgba, sim_tris, dispmap, nv):
+            return np.zeros((nv, 4), dtype=np.float32)
+
+        @staticmethod
+        def _colorize_jitter(j_fr, eps, fmask):
+            return np.ones((len(fmask), 4), dtype=np.float32)
 
         @staticmethod
         def _tag_view3d_redraw():
@@ -1145,6 +1203,9 @@ def test_fast_overlay_and_multi_compare() -> str:
             obj0 = fake_objs[slot0["meshes"][0]["obj_name"]]
             assert abs(obj0.location.x - 1.35) < 1e-5, f"Wrong slot X offset: {obj0.location.x}"
             assert fast_pos_calls[0] == 1, f"Expected 1 initial fast vertex write, got {fast_pos_calls[0]}"
+            assert gpu_rebuild_calls[0] == 1 and fake_gpu_cache.get("ClothQA", {}).get("has_mc") is True, (
+                "attach_multi_compare_dirs must immediately rebuild GPU hit batches for current frame (P1-2)"
+            )
 
             # Manual hide must be preserved & same-frame refresh (even when offset slider changes) must skip vertex rewrite!
             obj0.hide_viewport = True
@@ -1157,6 +1218,48 @@ def test_fast_overlay_and_multi_compare() -> str:
             # Changing frame must rewrite vertices via fast path
             mcmp.refresh_multi_slots(fake_scene, fake_state, 2, force=False, host=_FakeHost)
             assert fast_pos_calls[0] == 2, f"Frame-change refresh did not write vertices: {fast_pos_calls[0]}"
+
+            # Overlay runtime tests (P1-3): missing heatmap channel resets stale color + LR needle skips same-frame rebuild
+            slot0["telemetry_loaded"] = True
+            slot0["sims"] = [{
+                "name": "TestSkirt",
+                "verts_bl": np.zeros((n_frames, 2, 3), dtype=np.float32),
+                "sim_tris": np.array([[0, 1, 0]], dtype=np.int32),
+                "fixed_mask": np.array([False, False], dtype=bool),
+                "strain": None,
+                "flags": np.ones((n_frames, 2), dtype=np.uint8),
+                "depth": None,
+                "ref": np.zeros((n_frames, 2, 6), dtype=np.float32),
+                "lr_limits": np.array([[-0.05, 0.05, 0.1], [-0.05, 0.05, 0.1]], dtype=np.float32),
+                "dispmap": {"dummy": True},
+                "jitter": np.zeros((n_frames, 2), dtype=np.float32),
+                "needle_obj_name": "",
+            }]
+            fake_scene.qa_multi_sync_overlays = True
+            fake_scene.qa_color_mode = "JITTER"
+            fake_scene.qa_show_lr_needles = True
+            fake_scene.qa_lr_needles_all = False
+            mcmp.refresh_multi_slots(fake_scene, fake_state, 2, force=True, host=_FakeHost)
+            assert slot0["meshes"][0]["hm_cleared"] is False, "JITTER heatmap should mark hm_cleared=False"
+            needle_obj = fake_objs[slot0["sims"][0]["needle_obj_name"]]
+            assert getattr(needle_obj.data, "from_pydata_calls", 0) == 1, "Initial LR needle geometry should build once"
+            # Switch to STRAIN where strain telemetry is None -> must reset stale JITTER color; same frame LR needle must not rebuild
+            fake_scene.qa_color_mode = "STRAIN"
+            fake_scene.qa_multi_offset = 2.05
+            mcmp.refresh_multi_slots(fake_scene, fake_state, 2, force=True, host=_FakeHost)
+            assert slot0["meshes"][0]["hm_cleared"] is True and solid_rgba_resets[0] >= 1, (
+                "Missing STRAIN telemetry failed to reset stale JITTER heatmap color (P1-3)"
+            )
+            assert getattr(needle_obj.data, "from_pydata_calls", 0) == 1, (
+                "Same-frame offset drag redundantly rebuilt LR needle geometry (P1-3)"
+            )
+            assert abs(needle_obj.location.x - 2.05) < 1e-5, "LR needle X offset did not track qa_multi_offset"
+
+            # clear_multi_compare must purge _GPU_BATCH_CACHE for scene to prevent ghost red triangles (P1-2)
+            mcmp.clear_multi_compare(_FakeHost, fake_scene, fake_state)
+            assert fake_state["multi_compare"] is None and "ClothQA" not in fake_gpu_cache, (
+                "clear_multi_compare failed to purge host._GPU_BATCH_CACHE (P1-2)"
+            )
     finally:
         if prev_bpy is None:
             sys.modules.pop("bpy", None)
@@ -1234,10 +1337,200 @@ def test_fast_overlay_and_multi_compare() -> str:
         assert marker in host_src, f"load_qa_blender.py missing integration marker: {marker}"
     ps1_src = (TOOL_DIR / "build_blender_extension.ps1").read_text(encoding="utf-8")
     assert "[switch]$SyncLocalBlender" in ps1_src and "SYNC_3WAY_SHA256_MISMATCH" in ps1_src, "build_blender_extension.ps1 missing -SyncLocalBlender / 3-way SHA256 check"
+    assert "ThreadPoolExecutor" in mc_src and "qa_multi_sync_overlays" in mc_src, "qa_multi_compare.py missing v3.8.2 concurrent solver or tiered overlay sync"
+    assert "qa_multi_sync_overlays" in host_src and "show_mc_hits" in host_src, "load_qa_blender.py missing v3.8.2 multi-compare GPU hit sync"
     return (
         f"singleton_handles=1+1 after File->Open+reload | cleanup=0 | "
         f"live_mc_mock(fast_pos_skip_same_frame=ok, hide_preserved=ok) | AST_ops={checked_ops} host_attrs={len(mc_host_attrs)} ok"
     )
+
+
+def test_fast_v382_deadlock_and_multidisp() -> str:
+    """v3.8.2 regression lock: Optuna backend tag, Pareto deadlock stop-loss, multi-display matcher, and maxN/BB audit. [Gemini-Web]"""
+    import types
+    import cloth_opt_engine as eng
+    import cloth_opt_workflows as wf
+
+    # 1) Accurate optimizer_backend label (no more mislabeling CMA-ES without Optuna as numpy-evo-fallback)
+    assert eng.format_optimizer_backend("cmaes", True, "5.1.0") == "tri-cmaes+optuna-5.1.0"
+    assert eng.format_optimizer_backend("cmaes", False) == "tri-cmaes(p1-numpy-fallback)"
+    assert eng.format_optimizer_backend("tpe", True, "5.1.0") == "optuna-5.1.0"
+    assert eng.format_optimizer_backend("tpe", False) == "numpy-evo-fallback"
+
+    # 2) Calibration deadlock detector (mutual exclusion & all-disqualified vs healthy 0 false positive)
+    cal_ok = wf.diagnose_calibration_deadlock(
+        {"total_score": 74.0, "disqualified": False, "gate_failures": []},
+        {"total_score": 68.0, "disqualified": False, "gate_failures": []},
+        {"total_score": 71.0, "disqualified": False, "gate_failures": []},
+    )
+    assert cal_ok["alert"] == "NONE" and not cal_ok["recommend_cancel_auto_writeback"]
+
+    cal_mutex = wf.diagnose_calibration_deadlock(
+        {"total_score": 52.0, "disqualified": False, "gate_failures": []},
+        {"total_score": 32.0, "disqualified": True, "gate_failures": ["限位死锁（锁死率 48.0% > 上限 25.0%）"]},
+        {"total_score": 32.0, "disqualified": True, "gate_failures": ["肢体大面积外露（外露率 18.0% > 上限 8.0%）"]},
+    )
+    assert cal_mutex["alert"] == "STOP_PURE_SIM_DEADLOCK", f"Real scorer strings missed mutual exclusion: {cal_mutex}"
+    assert "CALIB_STIFF_VS_LOOSE_MUTUAL_EXCLUSION" in cal_mutex["signals"]
+    assert "clip_vs_iron_plate" in cal_mutex["deadlock_conflicts"]
+    assert "clip_vs_balloon" not in cal_mutex["deadlock_conflicts"], (
+        "False overlap: '肢体大面积外露' must NOT match balloon conflict tag!"
+    )
+
+    cal_real_strs = wf.diagnose_calibration_deadlock(
+        {"total_score": 50.0, "disqualified": False, "gate_failures": []},
+        {"total_score": 30.0, "disqualified": True, "gate_failures": ["单区动态吹爆（单区面积 P95=1.62× > 上限 1.35×）", "局部揉成一团（最差区面积保留率 P05=31.0% < 下限 45.0%）"]},
+        {"total_score": 30.0, "disqualified": True, "gate_failures": ["下摆严重反卷（反卷率 14.0% > 上限 5.0%）", "站立狂抖（站立微抖 2.40 mm > 上限 0.90 mm）"]},
+    )
+    assert cal_real_strs["alert"] == "STOP_PURE_SIM_DEADLOCK"
+    assert "CALIB_STIFF_VS_LOOSE_MUTUAL_EXCLUSION" in cal_real_strs["signals"]
+
+    # 3) Optimization deadlock detector (all-disqualified & low-score zero-gain vs healthy)
+    auth_dead = {"full_score": {"total_score": 29.6, "disqualified": True, "gate_failures": ["肢体外露深度超限（P95 外露 28.0 mm > 上限 15 mm）"]}}
+    fins_dead = [
+        {"id": "t1", "full_score": {"total_score": 31.5, "disqualified": True, "gate_failures": ["肢体外露深度超限（P95 外露 24.0 mm > 上限 15 mm）", "动态气球鼓包（总面积 P95=1.42× > 上限 1.25×）"]}},
+        {"id": "t2", "full_score": {"total_score": 31.3, "disqualified": True, "gate_failures": ["肢体大面积外露（外露率 16.0% > 上限 8.0%）"]}},
+    ]
+    dl_all = wf.diagnose_optimization_deadlock(
+        auth_dead,
+        fins_dead,
+        structure_audit={"LegMaxNSeverity": "CRITICAL", "LegTightMaxNCount": 240},
+    )
+    assert dl_all["alert"] == "STOP_PURE_SIM_DEADLOCK"
+    assert "ALL_FINALISTS_DISQUALIFIED" in dl_all["signals"]
+    assert "clip_vs_balloon" in dl_all["deadlock_conflicts"]
+    assert dl_all["recommend_cancel_auto_writeback"] is True
+    assert dl_all["structural_suspects"]
+
+    dl_ceil = wf.diagnose_optimization_deadlock(
+        {"full_score": {"total_score": 54.0, "disqualified": False, "gate_failures": []}},
+        [{"id": "t1", "full_score": {"total_score": 55.2, "disqualified": False, "gate_failures": []}}],
+    )
+    assert dl_ceil["alert"] == "STOP_PURE_SIM_DEADLOCK" and "LOW_SCORE_ZERO_GAIN_CEILING" in dl_ceil["signals"]
+
+    dl_ok = wf.diagnose_optimization_deadlock(
+        {"full_score": {"total_score": 72.0, "disqualified": False, "gate_failures": []}},
+        [{"id": "t1", "full_score": {"total_score": 75.5, "disqualified": False, "gate_failures": []}}],
+    )
+    assert dl_ok["alert"] == "NONE" and dl_ok["recommend_cancel_auto_writeback"] is False
+
+    # 3b) --chain-domains must NEVER auto-writeback #2 when a step triggers STOP_PURE_SIM_DEADLOCK (P0-1)
+    wb_called = [0]
+    orig_resolve = wf.resolve_chain_domain_order
+    orig_apply = wf._apply_champion_and_verify
+    try:
+        with tempfile.TemporaryDirectory(prefix="cloth_qa_chain_dl_") as td:
+            fake_parts = Path(td) / "dummy.partsbnd.dcx"
+            fake_parts.write_bytes(b"FAKEPARTS")
+            wf.resolve_chain_domain_order = lambda spec, exe, sp, ex: (
+                [{"cloth_name": "TestSkirt", "layer_tier": 1, "height_span_mm": 700.0, "num_particles": 200, "is_closed_hem": True, "azimuth_coverage": 0.9, "layer_reason": "test"}],
+                {},
+            )
+
+            def _forbidden_apply(**kwargs):
+                wb_called[0] += 1
+                raise AssertionError("Writeback must NOT be called on STOP_PURE_SIM_DEADLOCK!")
+
+            wf._apply_champion_and_verify = _forbidden_apply
+            fake_args = types.SimpleNamespace(
+                parts=str(fake_parts),
+                chain_domains="auto",
+                chain_champion=2,
+                chain_max_drop=1.5,
+                chain_on_regress="try1_then_stop",
+                chain_calibrate=False,
+                chain_no_sync_lo=True,
+                chain_verify_clips="a000_020300:1",
+                vis_backend="auto",
+                finals_backend="auto",
+                profile="",
+                user_profiles_dir="",
+                threads=4,
+                gpu_preset="RELEASE_FULL",
+                gpu_frame_stride=1,
+                gpu_max_particles=1300,
+            )
+
+            def _fake_run_opt(step_args):
+                return {
+                    "feasibility_alert": "STOP_PURE_SIM_DEADLOCK",
+                    "deadlock_report": dl_all,
+                    "champions": [{"champion_rank": 2, "id": "t1", "full_score": {"total_score": 31.5}}],
+                    "authored_baseline": {"full_score": {"total_score": 29.6}, "full_telemetry": {}},
+                    "meta": {"authored_meta": {}},
+                }
+
+            chain_res = wf.run_chain_domains(
+                args=fake_args,
+                runner_exe=RUNNER_EXE,
+                anim_dir=Path(td),
+                skel_path=None,
+                exam_name="TestExam",
+                short_clips="a000_020300:1",
+                full_clips="a000_020300:1",
+                clip_weights=None,
+                core_clips=None,
+                blender_exe=None,
+                use_gpu=False,
+                extra_runner_args=[],
+                out_dir=Path(td) / "out",
+                prog_path=None,
+                run_opt_fn=_fake_run_opt,
+                batch_server_cls=None,
+                gpu_worker_fn=lambda *a, **k: ({}, 0.0),
+                semantic_bucket_fn=lambda *a, **k: (0, "body", "body"),
+                resolve_active_knobs_fn=lambda *a, **k: [],
+            )
+            assert chain_res["status"] == "stopped_on_deadlock", f"Expected stopped_on_deadlock, got {chain_res['status']}"
+            assert wb_called[0] == 0, "run_chain_domains called writeback despite STOP_PURE_SIM_DEADLOCK!"
+            assert chain_res["steps"][0]["accepted_writeback"] is None
+    finally:
+        wf.resolve_chain_domain_order = orig_resolve
+        wf._apply_champion_and_verify = orig_apply
+
+    # 4) C# single-source-of-truth multi-display matcher (all 8 sites) + NaN/Inf + optional OP[5] guards
+    runner_cs = (TOOL_DIR / "ClothQaRunner.cs").read_text(encoding="utf-8")
+    assert "MatchClothDisplayMeshes(" in runner_cs, "ClothQaRunner.cs missing MatchClothDisplayMeshes"
+    assert "FirstOrDefault(o => o.m_objectSpaceDeformer != null && o.m_objectSpaceDeformer.m_partialWrite)" in runner_cs, (
+        "ClothQaRunner.cs ClothSimRuntime must handle missing OP[5] via FirstOrDefault (P0-4)"
+    )
+    cs_sites = (
+        "ClothQaBatchEval.cs",
+        "ClothQaGpuPipeline.cs",
+        "ClothQaGpuRadar.cs",
+        "ClothQaStructureAudit.cs",
+        "ClothQaValidator.cs",
+        "ClothQaGpuBatch.cs",
+        "ClothQaHkxWriter.cs",
+    )
+    for nm in cs_sites:
+        src = (TOOL_DIR / "runner_proj" / nm).read_text(encoding="utf-8")
+        assert "MatchClothDisplayMeshes(" in src, f"{nm} must call shared ClothQaRunner.MatchClothDisplayMeshes"
+        assert "m_bufferDefinitions[2]" not in src, f"{nm} still has residual m_bufferDefinitions[2] lookup (P1-4)"
+    audit_cs = (TOOL_DIR / "runner_proj" / "ClothQaStructureAudit.cs").read_text(encoding="utf-8")
+    assert "AuditLegFiniteMaxN(" in audit_cs and "AuditFlverBoundingBoxes(" in audit_cs, "ClothQaStructureAudit.cs missing v3.8.2 maxN / BB deterministic checks"
+    assert "float.IsFinite(" in audit_cs and "IsFiniteVec3(" in audit_cs, "ClothQaStructureAudit.cs missing NaN/Inf finite guards (P0-3)"
+    eng_src = (TOOL_DIR / "cloth_opt_engine.py").read_text(encoding="utf-8")
+    assert "DEADLOCK EARLY STOP" in eng_src, "cloth_opt_engine.py missing Round-1 deadlock early stop before rounds 2..N (P1-1)"
+
+    # 5) Live --audit-structure JSON schema check when Smithbox + sample are available
+    sb = detect_smithbox_dir()
+    sample_p, _ = detect_sample_parts("", "", sb) if sb else (None, None)
+    live_note = "live=skip"
+    if sb and sample_p and RUNNER_EXE.is_file():
+        r = subprocess.run(
+            [str(RUNNER_EXE), "--audit-structure", "--parts", str(sample_p), "--smithbox", str(sb)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        assert r.returncode == 0, f"--audit-structure failed: {r.stderr[-300:]}"
+        raw = (r.stdout or "").strip()
+        j = json.loads(raw[raw.index("{"):])
+        assert "bounding_box_audit" in j and "Status" in j["bounding_box_audit"], "Missing bounding_box_audit in --audit-structure JSON"
+        doms = j.get("domains") or []
+        assert doms and "LegMaxNSeverity" in doms[0] and "SecondaryDisplayMeshCount" in doms[0], "Missing v3.8.2 domain audit fields"
+        live_note = f"live({sample_p.name}: BB={j['bounding_box_audit']['Status']}, doms={len(doms)})"
+
+    return f"optuna_tag=ok | deadlock(cal+opt+0fp)=ok | multidisp+maxN+BB=ok | {live_note}"
 
 
 # =============================================================================
@@ -1807,6 +2100,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ("lo_and_radius_cliff_audit", test_fast_lo_and_radius_cliff_audit),
             ("crease_peak_anti_dilution", test_fast_crease_peak_anti_dilution),
             ("overlay_and_multi_compare", test_fast_overlay_and_multi_compare),
+            ("v382_deadlock_and_multidisp", test_fast_v382_deadlock_and_multidisp),
         ):
             results.append(_run_case("fast", name, fn))
         print(f"--- --fast elapsed: {time.perf_counter() - t_f0:.2f}s ---\n")

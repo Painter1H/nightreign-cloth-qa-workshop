@@ -62,6 +62,20 @@ except Exception:
     HAS_OPTUNA = False
 
 
+def format_optimizer_backend(sampler_mode: str, has_optuna: bool, optuna_version: str = "") -> str:
+    """Accurate backend tag so CMA-ES runs without Optuna are never mislabeled as pure numpy-evo-fallback. [Gemini-Web]"""
+    sm = str(sampler_mode or "cmaes").strip().lower()
+    if sm == "cmaes":
+        if has_optuna:
+            ver = optuna_version or (getattr(optuna, "__version__", "") if optuna is not None else "")
+            return f"tri-cmaes+optuna-{ver}" if ver else "tri-cmaes+optuna"
+        return "tri-cmaes(p1-numpy-fallback)"
+    if has_optuna:
+        ver = optuna_version or (getattr(optuna, "__version__", "") if optuna is not None else "")
+        return f"optuna-{ver}" if ver else "optuna"
+    return "numpy-evo-fallback"
+
+
 # Strict runtime-writable whitelist (NEVER includes AirDrag / CollidersEnable / LocalRangeEnable)
 FORBIDDEN_KEYS = {"air_drag", "airdrag", "colliders_enable", "collidersenable", "lr_enable", "local_range_enable", "localrangeenable"}
 
@@ -1364,7 +1378,23 @@ def render_review_markdown(payload: Dict[str, Any]) -> str:
         f"- **优化器与显卡**：`{meta['optimizer_backend']}` | 初试引擎：`{meta.get('stage1_backend', 'cpu')}` | GPU 14机位复试：未启用"
     )
     lines.append(f"- **总耗时**：**`{meta['timings']['total_s']:.1f} s`**（初试 `{meta['timings']['short_stage_s']:.1f} s` / 复试 C# `{meta['timings']['full_batch_s']:.1f} s` / GPU 复试 `{meta['timings'].get('gpu_total_s', 0.0):.1f} s`）")
+    if not meta.get("optuna_available", True):
+        lines.append(
+            "- **⚠️ 环境提示**：当前 Python 未安装 `optuna`，Phase 1 宏观搜盆已退化为纯 NumPy 采样（`cmaes` 模式的 Morris + Tri-CMA-ES 仍正常运行）；建议改用已装 Optuna 的 Blender 内置 `python.exe` 启动以获完整 Phase 1 TPE 搜索能力。"
+        )
     lines.append("")
+
+    dl_rep = payload.get("deadlock_report") or {}
+    if payload.get("feasibility_alert") == "STOP_PURE_SIM_DEADLOCK":
+        lines.append("> **🛑 纯物理可行性止损告警 (`STOP_PURE_SIM_DEADLOCK`) — 已取消默认推荐 `#2` 自动写回**")
+        lines.append(f"> - **判定摘要**：{dl_rep.get('summary_cn', '')}")
+        if dl_rep.get("top_gate_failures"):
+            lines.append(f"> - **高频红线冲突**：`{'` / `'.join(dl_rep['top_gate_failures'][:4])}`")
+        if dl_rep.get("structural_suspects"):
+            lines.append(f"> - **关联结构疑点**：{'；'.join(dl_rep['structural_suspects'])}")
+        for step_s in (dl_rep.get("next_steps_cn") or []):
+            lines.append(f"> - **建议动作**：{step_s}")
+        lines.append("")
 
     if len(r_hist) > 1:
         lines.append("## 0. 闭环多轮精炼演进轨迹")
@@ -1790,9 +1820,18 @@ def run_optimization(args: argparse.Namespace) -> Dict[str, Any]:
     fine_level = str(getattr(args, "fine_level", "standard") or "standard").strip().lower()
     use_morris = not bool(getattr(args, "no_morris", False))
 
+    if not HAS_OPTUNA:
+        print(
+            "[WARN] Current Python lacks 'optuna': Phase 1 macro TPE falls back to pure-NumPy "
+            f"(active backend='{format_optimizer_backend(sampler_mode, False)}'). "
+            "Tip: run via Blender's bundled python.exe (where optuna is installed) for full TPE+CMA-ES.",
+            file=sys.stderr,
+        )
+
     print(
         f"[v3.8 OPT] target={args.cloth} | exam={exam_name} | profile={profile['name']}({profile['id']}) | "
-        f"sampler={sampler_mode.upper()}({'Morris+TriCMA' if sampler_mode == 'cmaes' else 'TPE-CL'}) | fine={fine_level} | "
+        f"sampler={sampler_mode.upper()}({'Morris+TriCMA' if sampler_mode == 'cmaes' else 'TPE-CL'}) | "
+        f"backend={format_optimizer_backend(sampler_mode, HAS_OPTUNA)} | fine={fine_level} | "
         f"stage1={'GPU-OpenCL' if use_gpu_stage1 else 'CPU-MT'}(vis={stage1_vis_cams_init}cam) | "
         f"finals={finals_backend_req.upper()} | vis={vis_backend_req.upper() if use_gpu else 'OFF'} | rounds={n_rounds}"
     )
@@ -2726,9 +2765,29 @@ def run_optimization(args: argparse.Namespace) -> Dict[str, Any]:
             # ROUND 2..N: Closed-Loop Joint Refinement Around True Full-Exam Champions
             # (Reuses persistent GPU Stage 1 server + persistent Stage 2 base_cache!)
             # =========================================================================
+            r1_deadlock_stop = False
+            if n_rounds >= 2 and authored_final is not None:
+                r1_finals_ranked = sorted(
+                    [r for r in final_records_by_id.values() if r["id"] != "authored"],
+                    key=lambda r: (not r["full_score"]["disqualified"], r["full_score"]["total_score"]),
+                    reverse=True,
+                )
+                r1_dl = wf.diagnose_optimization_deadlock(
+                    authored_final=authored_final,
+                    finalists_ranked=r1_finals_ranked,
+                    structure_audit=(authored_meta or {}).get("structureAudit"),
+                )
+                if r1_dl.get("alert") == "STOP_PURE_SIM_DEADLOCK":
+                    r1_deadlock_stop = True
+                    rounds_history[-1]["note"] = "首轮触发纯物理死锁止损，跳过后续精磨轮次"
+                    print(
+                        f"  [DEADLOCK EARLY STOP] Round 1 hit STOP_PURE_SIM_DEADLOCK "
+                        f"({r1_dl['summary_cn']}) -> skipping rounds 2..{n_rounds}."
+                    )
+
             base_ref_trials = max(48, int(getattr(args, "refine_trials", 480)))
             for r_idx in range(2, n_rounds + 1):
-                if not champions:
+                if r1_deadlock_stop or not champions:
                     break
                 t_rr = time.perf_counter()
                 r_radius = max(0.08, 0.25 / (2.0 ** (r_idx - 2)))
@@ -2921,7 +2980,8 @@ def run_optimization(args: argparse.Namespace) -> Dict[str, Any]:
             "sampler_mode": sampler_mode,
             "fine_level": fine_level,
             "morris_screening": morris_report,
-            "optimizer_backend": f"tri-cmaes+optuna-{optuna.__version__}" if (sampler_mode == "cmaes" and HAS_OPTUNA) else (f"optuna-{optuna.__version__}" if HAS_OPTUNA else "numpy-evo-fallback"),
+            "optuna_available": HAS_OPTUNA,
+            "optimizer_backend": format_optimizer_backend(sampler_mode, HAS_OPTUNA),
             "stage1_backend": stage1_backend_actual,
             "finals_backend": finals_backend_actual,
             "vis_backend": vis_backend_actual,
@@ -2962,6 +3022,13 @@ def run_optimization(args: argparse.Namespace) -> Dict[str, Any]:
             "best_short_score": round(max((t["short_score"]["total_score"] for t in all_short_trials if t["id"] != "authored"), default=0.0), 2),
         },
     }
+    deadlock_report = wf.diagnose_optimization_deadlock(
+        authored_final=authored_final,
+        finalists_ranked=payload["finalists_ranked"],
+        structure_audit=(authored_meta or {}).get("structureAudit"),
+    )
+    payload["feasibility_alert"] = deadlock_report["alert"]
+    payload["deadlock_report"] = deadlock_report
 
     cand_json_path = out_dir / "candidates.json"
     summary_md_path = out_dir / "review_summary.md"
@@ -2970,6 +3037,8 @@ def run_optimization(args: argparse.Namespace) -> Dict[str, Any]:
     _write_progress(prog_path, "done", n_rounds, n_rounds, f"炼丹完成！总耗时 {timings['total_s']:.1f} s -> {out_dir.name}")
 
     print(f"\n[v3.8 OPT DONE] total={timings['total_s']:.1f}s (rounds={len(rounds_history)}) -> {out_dir}")
+    if payload["feasibility_alert"] == "STOP_PURE_SIM_DEADLOCK":
+        print(f"  [DEADLOCK STOP-LOSS] {deadlock_report['summary_cn']}")
     print(f"  authored : {authored_final['full_score']['total_score']:.2f} ({authored_final['full_score']['grade']})")
     for ch in champions:
         d = ch["full_score"]["dimensions"]

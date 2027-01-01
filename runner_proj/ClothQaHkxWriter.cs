@@ -657,13 +657,8 @@ public static class ClothQaHkxWriter {
             for (int ci = 1; ci < cc.m_clothDatas.Count; ci++) {
                 var cd = cc.m_clothDatas[ci];
                 if (!cd.m_name.Equals(targetClothName, StringComparison.OrdinalIgnoreCase)) continue;
-                string b2Name = cd.m_bufferDefinitions[2].m_name;
-                for (int m = 0; m < flv.Meshes.Count; m++) {
-                    if (flv.Meshes[m].Vertices.Count == cd.m_bufferDefinitions[2].m_numVertices &&
-                        flv.Nodes[flv.Meshes[m].NodeIndex].Name.Equals(b2Name, StringComparison.OrdinalIgnoreCase)) {
-                        return (cd, m);
-                    }
-                }
+                var (mi, _) = ClothQaRunner.MatchClothDisplayMeshes(cd, flv);
+                if (mi >= 0) return (cd, mi);
             }
             throw new Exception($"Cannot match cloth '{targetClothName}' to FLVER mesh for parity check.");
         }

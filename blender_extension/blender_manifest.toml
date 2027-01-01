@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "nightreign_cloth_qa"
-version = "3.8.1"
+version = "3.8.2"
 name = "黑夜君临 · 布料可视化工坊"
 tagline = "Elden Ring Nightreign Havok 2018 布料离线仿真、OpenCL 全显存 14 机位炼丹、自穿模检测与多域自动接力工坊"
 maintainer = "Painter1H"

@@ -114,6 +114,14 @@ public static class ClothQaStructureAudit {
         // 6. HemCoverageBudget (v3.7.0): closed-loop hem perimeter vs exam max foot stride
         public HemCoverageBudgetInfo HemCoverageBudget { get; set; } = new();
 
+        // 7. LegFiniteMaxN (v3.8.2): leg-covering skirt tight finite maxN redline guard (anti leg-capsule deadlock) [Gemini-Web]
+        public bool HasLegColliders { get; set; }
+        public int LegTightMaxNCount { get; set; }
+        public double LegTightMaxNRatio { get; set; }
+        public double LegMinFiniteMaxNMm { get; set; } = -1.0; // -1 means no finite maxN
+        public string LegMaxNSeverity { get; set; } = "PASS"; // PASS | WARN | CRITICAL
+        public int SecondaryDisplayMeshCount { get; set; }
+
         public List<string> IssuesCn { get; set; } = new();
         public string SummaryCn { get; set; } = "";
     }
@@ -166,6 +174,17 @@ public static class ClothQaStructureAudit {
         public List<string> FlverUnexpectedLSuffix { get; set; } = new();
         public List<string> UnmatchedFlverTextures { get; set; } = new();
         public List<string> MissingFromLoVsHi { get; set; } = new();
+        public List<string> IssuesCn { get; set; } = new();
+        public string SummaryCn { get; set; } = "";
+    }
+
+    public sealed class FlverBoundingBoxAuditResult {
+        public string Status { get; set; } = "PASS"; // PASS | WARN | CRITICAL
+        public int CheckedMeshCount { get; set; }
+        public int SpillMeshCount { get; set; }
+        public double MaxMeshSpillMm { get; set; }
+        public double HeaderSpillMm { get; set; }
+        public List<string> SpillMeshDetails { get; set; } = new();
         public List<string> IssuesCn { get; set; } = new();
         public string SummaryCn { get; set; } = "";
     }
@@ -1274,6 +1293,7 @@ public static class ClothQaStructureAudit {
         // --- 5. v3.7.0 Collider Joint-Chain Gaps & Closed Hem Coverage Budget ---
         AuditColliderJointGaps(rt, dstSkel, refSkelW, decodedClips, res);
         AuditHemCoverageBudget(rt, dstSkel, pelvisIdx, decodedClips, res);
+        AuditLegFiniteMaxN(rt, dstSkel, res);
 
         // --- 6. Status & Plain-Chinese Summary ---
         if (res.SuspectPinCount > 0)
@@ -1298,14 +1318,17 @@ public static class ClothQaStructureAudit {
         if (hb != null && hb.Severity != "PASS") {
             res.IssuesCn.Add($"闭环底摆周长不足：静立 {hb.HemCircumferenceCm:F0}cm vs {hb.StrideRefBonePair}最大步幅 {hb.ExamMaxStrideCm:F0}cm（建议 ≥{hb.RecommendedMinHemCm:F0}cm，覆盖率 {hb.CoverageRatio * 100.0:F0}%），纯调参存在几何极限");
         }
+        if (res.LegMaxNSeverity != "PASS") {
+            res.IssuesCn.Add($"遮腿布料有限 maxN 红线风险：{res.LegTightMaxNCount} 粒动态质点（{res.LegTightMaxNRatio * 100.0:F0}%）设置过紧外推上限（<35mm，最小 {res.LegMinFiniteMaxNMm:F1}mm），极易与腿部碰撞体正面死锁，建议改为 maxN=+∞");
+        }
 
         if (res.SuspectPinCount >= 3 || res.SimRedEdgesGt85Count >= 4 || res.DispRedEdgesGt110Count >= 4 ||
             res.ColliderGapCritCount > 0 || (res.ColliderCliffCritCount >= 2 && res.MaxColliderRadiusCliffMm >= 35.0) ||
-            (hb != null && hb.Severity == "CRITICAL"))
+            (hb != null && hb.Severity == "CRITICAL") || res.LegMaxNSeverity == "CRITICAL")
             res.Status = "CRITICAL";
         else if (res.SuspectPinCount >= 1 || res.SimWarnEdgesGt60Count >= 4 || res.DispWarnEdgesGt80Count >= 4 ||
             res.FitP95Mm > 55.0 || res.ColliderGapWarnCount > 0 || res.ColliderCliffCritCount > 0 ||
-            res.ColliderCliffWarnCount > 0 || (hb != null && hb.Severity == "WARN"))
+            res.ColliderCliffWarnCount > 0 || (hb != null && hb.Severity == "WARN") || res.LegMaxNSeverity == "WARN")
             res.Status = "WARN";
         else
             res.Status = "PASS";
@@ -1313,6 +1336,160 @@ public static class ClothQaStructureAudit {
         res.SummaryCn = res.IssuesCn.Count > 0
             ? string.Join("；", res.IssuesCn)
             : $"结构健康（垂长 {res.ClothHeightSpanMm:F0}mm · 0 暗桩 · 模拟最长边 {res.SimMaxEdgeMm:F0}mm · 关节净缝 {res.MaxColliderGapMm:F0}mm · 半径最大差 {res.MaxColliderRadiusCliffMm:F0}mm）";
+        return res;
+    }
+
+    static void AuditLegFiniteMaxN(ClothQaRunner.ClothSimRuntime rt, hkaSkeleton dstSkel, DomainAuditResult res) {
+        if (rt?.Sim == null) return;
+        var sim = rt.Sim;
+        bool hasLeg = false;
+        if (sim.m_perInstanceCollidables != null && sim.m_collidableTransformMap?.m_transformIndices != null) {
+            int nCol = Math.Min(sim.m_perInstanceCollidables.Count, sim.m_collidableTransformMap.m_transformIndices.Count);
+            for (int k = 0; k < nCol; k++) {
+                var col = sim.m_perInstanceCollidables[k];
+                if (col == null || !col.m_enabled) continue;
+                int bi = (int)sim.m_collidableTransformMap.m_transformIndices[k];
+                string bn = (dstSkel?.m_bones != null && bi >= 0 && bi < dstSkel.m_bones.Count) ? (dstSkel.m_bones[bi].m_name ?? "") : "";
+                string cn = col.m_name ?? "";
+                if (bn.Contains("Thigh", StringComparison.OrdinalIgnoreCase) || bn.Contains("Calf", StringComparison.OrdinalIgnoreCase) ||
+                    cn.Contains("Thigh", StringComparison.OrdinalIgnoreCase) || cn.Contains("Calf", StringComparison.OrdinalIgnoreCase)) {
+                    hasLeg = true;
+                    break;
+                }
+            }
+        }
+        res.HasLegColliders = hasLeg;
+        var fixedSet = new HashSet<int>(rt.FixedParticles ?? Array.Empty<int>());
+        int dynCnt = 0;
+        var tightSet = new HashSet<int>();
+        var veryTightSet = new HashSet<int>();
+        float minMaxN = float.MaxValue;
+        for (int pi = 0; pi < rt.NumP; pi++) {
+            if (!fixedSet.Contains(pi) && sim.m_particleDatas[pi].m_invMass > 0f) dynCnt++;
+        }
+        if (hasLeg && dynCnt > 0 && sim.m_staticConstraintSets != null) {
+            foreach (var lr in sim.m_staticConstraintSets.OfType<hclLocalRangeConstraintSet>()) {
+                if (!lr.m_applyNormalComponent || lr.m_localConstraints == null) continue;
+                foreach (var lc in lr.m_localConstraints) {
+                    int pi = lc.m_particleIndex;
+                    if (pi < 0 || pi >= rt.NumP || fixedSet.Contains(pi) || sim.m_particleDatas[pi].m_invMass <= 0f) continue;
+                    if (float.IsFinite(lc.m_maxNormalDistance) && lc.m_maxNormalDistance < 1e4f) {
+                        if (lc.m_maxNormalDistance < minMaxN) minMaxN = lc.m_maxNormalDistance;
+                        if (lc.m_maxNormalDistance < 0.035f) tightSet.Add(pi);
+                        if (lc.m_maxNormalDistance <= 0.015f) veryTightSet.Add(pi);
+                    }
+                }
+            }
+        }
+        res.LegTightMaxNCount = tightSet.Count;
+        res.LegTightMaxNRatio = dynCnt > 0 ? Math.Round((double)tightSet.Count / dynCnt, 4) : 0.0;
+        res.LegMinFiniteMaxNMm = (float.IsFinite(minMaxN) && minMaxN < 1e4f) ? Math.Round(minMaxN * 1000.0, 1) : -1.0;
+        double veryTightRatio = dynCnt > 0 ? (double)veryTightSet.Count / dynCnt : 0.0;
+        if (hasLeg && (res.LegTightMaxNRatio >= 0.45 || (res.LegTightMaxNRatio >= 0.25 && veryTightRatio >= 0.15)))
+            res.LegMaxNSeverity = "CRITICAL";
+        else if (hasLeg && res.LegTightMaxNRatio >= 0.20)
+            res.LegMaxNSeverity = "WARN";
+        else
+            res.LegMaxNSeverity = "PASS";
+    }
+
+    static bool IsFiniteVec3(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
+
+    public static FlverBoundingBoxAuditResult AuditFlverBoundingBoxes(FLVER2 flv) {
+        var res = new FlverBoundingBoxAuditResult();
+        if (flv == null || flv.Meshes == null) return res;
+        Vector3 gMin = new Vector3(float.MaxValue), gMax = new Vector3(float.MinValue);
+        bool anyVis = false;
+        bool anyFiniteVert = false;
+        bool anyNonFinite = false;
+        double maxMeshSpill = 0.0;
+        for (int mi = 0; mi < flv.Meshes.Count; mi++) {
+            var fm = flv.Meshes[mi];
+            if (fm.Vertices == null || fm.Vertices.Count == 0 || fm.FaceSets == null || fm.FaceSets.Count == 0 || fm.FaceSets[0].Indices == null || fm.FaceSets[0].Indices.Count == 0)
+                continue;
+            anyVis = true;
+            res.CheckedMeshCount++;
+            Vector3 vMin = new Vector3(float.MaxValue), vMax = new Vector3(float.MinValue);
+            bool meshNonFiniteVert = false;
+            bool meshHasFiniteVert = false;
+            foreach (var v in fm.Vertices) {
+                if (!IsFiniteVec3(v.Position)) {
+                    meshNonFiniteVert = true;
+                    anyNonFinite = true;
+                    continue;
+                }
+                meshHasFiniteVert = true;
+                anyFiniteVert = true;
+                vMin = Vector3.Min(vMin, v.Position);
+                vMax = Vector3.Max(vMax, v.Position);
+                gMin = Vector3.Min(gMin, v.Position);
+                gMax = Vector3.Max(gMax, v.Position);
+            }
+            string nodeName = (fm.NodeIndex >= 0 && fm.NodeIndex < flv.Nodes.Count) ? flv.Nodes[fm.NodeIndex].Name : $"M{mi}";
+            if (meshNonFiniteVert) {
+                res.SpillMeshCount++;
+                res.SpillMeshDetails.Add($"Mesh[{mi}]({nodeName}): 顶点坐标含 NaN/Inf");
+                continue;
+            }
+            if (fm.BoundingBox == null || !meshHasFiniteVert) continue;
+            var bMin = fm.BoundingBox.Min;
+            var bMax = fm.BoundingBox.Max;
+            if (!IsFiniteVec3(bMin) || !IsFiniteVec3(bMax)) {
+                anyNonFinite = true;
+                res.SpillMeshCount++;
+                res.SpillMeshDetails.Add($"Mesh[{mi}]({nodeName}): BoundingBox含 NaN/Inf");
+                continue;
+            }
+            bool inverted = bMin.X > bMax.X + 1e-4f || bMin.Y > bMax.Y + 1e-4f || bMin.Z > bMax.Z + 1e-4f;
+            float spill = MathF.Max(0f, MathF.Max(
+                MathF.Max(bMin.X - vMin.X, MathF.Max(bMin.Y - vMin.Y, bMin.Z - vMin.Z)),
+                MathF.Max(vMax.X - bMax.X, MathF.Max(vMax.Y - bMax.Y, vMax.Z - bMax.Z))));
+            double spillMm = float.IsFinite(spill) ? Math.Round(spill * 1000.0, 2) : 0.0;
+            if (!float.IsFinite(spill)) anyNonFinite = true;
+            if (spillMm > maxMeshSpill) maxMeshSpill = spillMm;
+            if (inverted || !float.IsFinite(spill) || spillMm > 2.0) {
+                res.SpillMeshCount++;
+                res.SpillMeshDetails.Add(inverted ? $"Mesh[{mi}]({nodeName}): BoundingBox反转" : (!float.IsFinite(spill) ? $"Mesh[{mi}]({nodeName}): BoundingBox越界非有限值" : $"Mesh[{mi}]({nodeName}): 顶点越界 {spillMm:F1}mm"));
+            }
+        }
+        res.MaxMeshSpillMm = maxMeshSpill;
+        if (anyVis && flv.Header != null) {
+            var hMin = flv.Header.BoundingBoxMin;
+            var hMax = flv.Header.BoundingBoxMax;
+            if (!IsFiniteVec3(hMin) || !IsFiniteVec3(hMax)) {
+                anyNonFinite = true;
+                res.HeaderSpillMm = 0.0;
+                res.IssuesCn.Add("FLVER 全局 Header.BoundingBox 含 NaN/Inf");
+            } else if (anyFiniteVert) {
+                bool hInv = hMin.X > hMax.X + 1e-4f || hMin.Y > hMax.Y + 1e-4f || hMin.Z > hMax.Z + 1e-4f;
+                float hSpill = MathF.Max(0f, MathF.Max(
+                    MathF.Max(hMin.X - gMin.X, MathF.Max(hMin.Y - gMin.Y, hMin.Z - gMin.Z)),
+                    MathF.Max(gMax.X - hMax.X, MathF.Max(gMax.Y - hMax.Y, gMax.Z - hMax.Z))));
+                if (!float.IsFinite(hSpill)) {
+                    anyNonFinite = true;
+                    res.HeaderSpillMm = 0.0;
+                    res.IssuesCn.Add("FLVER 全局 Header.BoundingBox 越界计算非有限值");
+                } else {
+                    res.HeaderSpillMm = Math.Round(hSpill * 1000.0, 2);
+                    if (hInv || res.HeaderSpillMm > 2.0) {
+                        res.IssuesCn.Add(hInv ? "FLVER 全局 Header.BoundingBox 反转" : $"FLVER 全局 Header.BoundingBox 未包全可见顶点（越界 {res.HeaderSpillMm:F1}mm），手动修型后请重算包围盒");
+                    }
+                }
+            }
+        }
+        if (res.SpillMeshCount > 0) {
+            string sample = string.Join(", ", res.SpillMeshDetails.Take(4));
+            res.IssuesCn.Add($"{res.SpillMeshCount}/{res.CheckedMeshCount} 个可见网格 BoundingBox 越界或异常（最大 {res.MaxMeshSpillMm:F1}mm：{sample}），易引发视锥裁切闪消");
+        }
+        if (anyNonFinite || res.MaxMeshSpillMm > 10.0 || res.HeaderSpillMm > 10.0 || res.SpillMeshDetails.Any(s => s.Contains("反转")) || res.IssuesCn.Any(s => s.Contains("反转")))
+            res.Status = "CRITICAL";
+        else if (res.IssuesCn.Count > 0)
+            res.Status = "WARN";
+        else
+            res.Status = "PASS";
+        res.SummaryCn = res.IssuesCn.Count > 0
+            ? string.Join("；", res.IssuesCn)
+            : $"FLVER 包围盒健康（{res.CheckedMeshCount} 个可见网格全包覆，最大越界 {Math.Max(res.MaxMeshSpillMm, res.HeaderSpillMm):F1}mm）";
         return res;
     }
 
@@ -1594,23 +1771,18 @@ public static class ClothQaStructureAudit {
         var domains = new List<DomainAuditResult>();
         for (int ci = 1; ci < cc.m_clothDatas.Count; ci++) {
             var cd = cc.m_clothDatas[ci];
-            if (cd.m_bufferDefinitions.Count < 3) continue;
             if (clothFilter != null && clothFilter.Count > 0 && !clothFilter.Contains(cd.m_name)) continue;
-            string b2Name = cd.m_bufferDefinitions[2].m_name;
-            int mi = -1;
-            for (int m = 0; m < flv.Meshes.Count; m++) {
-                if (flv.Meshes[m].Vertices.Count == cd.m_bufferDefinitions[2].m_numVertices &&
-                    flv.Nodes[flv.Meshes[m].NodeIndex].Name.Equals(b2Name, StringComparison.OrdinalIgnoreCase)) {
-                    mi = m; break;
-                }
-            }
+            var (mi, allDisps) = ClothQaRunner.MatchClothDisplayMeshes(cd, flv);
             if (mi < 0) continue;
             var rt = new ClothQaRunner.ClothSimRuntime(cd, mi, flv.Meshes[mi]);
             rt.SetRefSkeleton(dstRefW);
-            domains.Add(AuditDomain(rt, flv.Meshes[mi], dstRefW, dstSkel, pelvisIdx, decodedClips));
+            var domRes = AuditDomain(rt, flv.Meshes[mi], dstRefW, dstSkel, pelvisIdx, decodedClips);
+            domRes.SecondaryDisplayMeshCount = Math.Max(0, allDisps.Count - 1);
+            domains.Add(domRes);
         }
 
         var loTextureAudit = AuditLoTextureSuffix(partsBndPath);
+        var boundingBoxAudit = AuditFlverBoundingBoxes(flv);
 
         sw.Stop();
         var payload = new {
@@ -1624,6 +1796,7 @@ public static class ClothQaStructureAudit {
             warn_count = domains.Count(d => d.Status == "WARN"),
             pass_count = domains.Count(d => d.Status == "PASS"),
             lo_texture_audit = loTextureAudit,
+            bounding_box_audit = boundingBoxAudit,
             domains,
         };
         string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
